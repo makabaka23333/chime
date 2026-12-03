@@ -12,7 +12,10 @@ permissions:
 
 jobs:
   build-lite:
-    runs-on: macos-15
+    # macOS 26 SDK is required: NSGlassEffectView does not exist in the macos-15 image's SDK, and
+    # `#available` guards runtime, not compile-time symbol presence. Deployment target stays 14, so
+    # the glass symbol is weak-linked and the app still installs on macOS 14+.
+    runs-on: macos-26
     env:
       UPSTREAM_LITE_URL: https://github.com/tyrchen/chime/releases/download/v0.27.0/Chime-app-v0.27.0-macos-arm64.zip
       UPSTREAM_LITE_SHA256: 068d22f71635336bf66663e45b6357a2331c5182aa7e241c70f6db04441d4f69
