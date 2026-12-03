@@ -766,10 +766,13 @@ public final class CandidatePanel: NSPanel {
             icon.image = NSImage(systemSymbolName: symbolName, accessibilityDescription: title)?
                 .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 11, weight: .medium))
             icon.contentTintColor = theme.secondaryText
-            // A symbol's intrinsic height is the image, not the font, so size it to a real text label.
+            // A symbol's intrinsic height is the image, not the font, so borrow a text label's height.
             let probe = NSTextField(labelWithString: title)
             probe.font = font
-            extraConstraints.append(icon.heightAnchor.constraint(equalTo: probe.heightAnchor))
+            // Read the probe as a constant: a constraint to a detached view dangles once ARC frees it.
+            extraConstraints.append(
+                icon.heightAnchor.constraint(equalToConstant: ceil(probe.intrinsicContentSize.height))
+            )
             content = icon
         } else {
             let lbl = NSTextField(labelWithString: title)
