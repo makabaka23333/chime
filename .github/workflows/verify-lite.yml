@@ -1,10 +1,14 @@
 name: Verify Build (Lite, No Models)
 
-# Manual-only: builds the candidate-panel UI changes into an installable .app without the heavy
-# torch model distillation or the .imepack cartridges. Reuses the published lite bundle's dict and
-# resources, swaps in the freshly built binary, and keeps the result as a downloadable artifact.
+# Manual or push-triggered: builds the candidate-panel UI changes into an installable .app without
+# the heavy torch model distillation or the .imepack cartridges. Reuses the published lite bundle's
+# dict and resources, swaps in the freshly built binary, and keeps the result as an artifact.
+# `push` is scoped to this feature branch because workflow_dispatch needs the file on the default
+# branch, which it is not.
 on:
   workflow_dispatch:
+  push:
+    branches: ["feat/candidate-glass-material"]
 
 permissions:
   contents: read
