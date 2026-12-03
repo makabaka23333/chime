@@ -24,7 +24,8 @@ jobs:
         run: rustup toolchain install stable --profile minimal
 
       - name: Rust unit tests (config layer, no neural features)
-        run: cargo test -p chime-core --lib --no-default-features config::
+        # Quoted: a bare `config::` scalar reads as a nested YAML mapping and breaks the whole file.
+        run: 'cargo test -p chime-core --lib --no-default-features config::'
 
       # swift-build compiles chime-ffi + the Swift release binary. It does NOT depend on
       # build-core-dict, so no torch distillation and no .imepack packing happen here.
