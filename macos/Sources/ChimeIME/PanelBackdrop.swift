@@ -378,9 +378,6 @@ public final class PanelBackdrop {
                 glass.style = .regular
                 glass.cornerRadius = radius
                 glass.tintColor = tint
-                if #available(macOS 27.0, *) {
-                    glass.effectIsInteractive = false
-                }
             } else if let vibrancy = backdrop as? NSVisualEffectView {
                 vibrancy.layer?.cornerRadius = radius
                 vibrancy.layer?.cornerCurve = curve
