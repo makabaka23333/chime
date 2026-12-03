@@ -307,6 +307,10 @@ struct ChimeSettingsView: View {
                     // Live miniature preview of the selected candidate bar palette.
                     let activePalette = CandidateThemePalette.resolve(config.candidate_theme)
                     let previewItems = ["清风", "轻风", "清丰", "青峰", "晴风"]
+                    // 同心模式内层圆角 = 面板圆角 − 上下边距，保底 2 pt；与宿主面板派生规则同源。
+                    let previewCellRadius = config.candidate_radius_coupling == "concentric"
+                        ? max(2, config.candidate_panel_radius - config.candidate_padding_v)
+                        : config.candidate_cell_radius
                     HStack(spacing: 6) {
                         ForEach(Array(previewItems.enumerated()), id: \.offset) { idx, word in
                             HStack(spacing: 3) {
@@ -317,18 +321,18 @@ struct ChimeSettingsView: View {
                                     .font(.system(size: CGFloat(config.candidate_font_size), weight: idx == 0 ? .semibold : .regular))
                                     .foregroundStyle(Color(nsColor: activePalette.primaryText))
                             }
-                            .padding(.horizontal, 7)
+                            .padding(.horizontal, config.candidate_cell_padding)
                             .padding(.vertical, 4)
                             .background(
-                                RoundedRectangle(cornerRadius: 6)
+                                RoundedRectangle(cornerRadius: previewCellRadius)
                                     .fill(Color(nsColor: idx == 0 ? activePalette.selectedBackground : activePalette.normalBackground))
                             )
                         }
                     }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 7)
+                    .padding(.horizontal, config.candidate_padding_h)
+                    .padding(.vertical, config.candidate_padding_v)
                     .background(
-                        RoundedRectangle(cornerRadius: 10)
+                        RoundedRectangle(cornerRadius: config.candidate_panel_radius)
                             .fill(
                                 activePalette == .system
                                     ? Color(nsColor: .windowBackgroundColor).opacity(0.92)
@@ -336,12 +340,14 @@ struct ChimeSettingsView: View {
                             )
                     )
                     .overlay(
-                        RoundedRectangle(cornerRadius: 10)
+                        RoundedRectangle(cornerRadius: config.candidate_panel_radius)
                             .stroke(Color(nsColor: activePalette.borderColor), lineWidth: 0.75)
                     )
                     .shadow(color: .black.opacity(0.06), radius: 4, y: 1)
                     .padding(.top, 2)
                 }
+
+                CandidateAppearanceControls(config: $config)
 
                 Picker("候选栏排列方向", selection: $config.candidate_layout) {
                     Text("横排单行（按下键 ↓ 可展开 5×5 面板）").tag("horizontal")
@@ -1061,6 +1067,97 @@ struct ChimeSettingsView: View {
             } catch {
                 syncStatusMessage = "读取同步文件失败：\(error.localizedDescription)"
             }
+        }
+    }
+}
+
+/// Material, corner-radius coupling, radii and paddings for the floating candidate bar.
+private struct CandidateAppearanceControls: View {
+    @Binding var config: ChimeConfigDTO
+
+    private var glassSupported: Bool {
+        ProcessInfo.processInfo.isOperatingSystemAtLeast(
+            OperatingSystemVersion(majorVersion: 26, minorVersion: 0, patchVersion: 0)
+        )
+    }
+
+    private var isConcentric: Bool { config.candidate_radius_coupling == "concentric" }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("背景材质与圆角（v0.27.0 起可由用户微调）")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+
+            Picker("候选栏材质", selection: $config.candidate_material) {
+                Text("毛玻璃").tag("vibrancy")
+                Text("液态玻璃").tag("glass").disabled(!glassSupported)
+            }
+            .pickerStyle(.segmented)
+
+            if !glassSupported {
+                Text("液态玻璃需 macOS 26 或更高版本；当前系统下宿主自动回退为毛玻璃。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else {
+                // 实测：NSGlassEffectView 仅有 style 两档，浓度与折射由 WindowServer 全局施加，无应用内数值参数。
+                Text("液态玻璃的浓度与折射跟随系统外观设置，应用内无数值参数。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Picker("圆角关系", selection: $config.candidate_radius_coupling) {
+                Text("独立（各圆角分别调节）").tag("independent")
+                Text("同心（内层由面板圆角派生）").tag("concentric")
+            }
+
+            if isConcentric {
+                Text("同心模式下：内层圆角 = 面板圆角 − 上下边距（保底 2 pt，不会退化成直角），候选格与徽章圆角由此派生；因此调整上下边距会连带改变内层圆角，两个内层滑杆不可手动调节。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            sliderRow("面板圆角", value: $config.candidate_panel_radius, range: 0...24)
+            sliderRow("候选格圆角", value: $config.candidate_cell_radius, range: 0...16, enabled: !isConcentric)
+            sliderRow("徽章圆角", value: $config.candidate_badge_radius, range: 0...12, enabled: !isConcentric)
+            sliderRow("上下边距", value: $config.candidate_padding_v, range: 0...16)
+            sliderRow("左右边距", value: $config.candidate_padding_h, range: 0...24)
+            sliderRow("格内边距", value: $config.candidate_cell_padding, range: 0...16)
+
+            // 面板圆角真实可绘上限取决于面板高度，由宿主按几何夹取，此处不做二次夹取以免冲突。
+            HStack {
+                Button("恢复默认外观（对齐 v0.26.0 观感）") {
+                    config.candidate_material = "vibrancy"
+                    config.candidate_radius_coupling = "independent"
+                    config.candidate_panel_radius = 11.0
+                    config.candidate_cell_radius = 6.0
+                    config.candidate_badge_radius = 5.0
+                    config.candidate_padding_v = 7.0
+                    config.candidate_padding_h = 10.0
+                    config.candidate_cell_padding = 7.0
+                }
+                Spacer()
+            }
+        }
+        .padding(.top, 4)
+    }
+
+    private func sliderRow(
+        _ title: String,
+        value: Binding<Double>,
+        range: ClosedRange<Double>,
+        enabled: Bool = true
+    ) -> some View {
+        HStack(spacing: 8) {
+            Text(title)
+                .font(.callout)
+                .frame(width: 72, alignment: .leading)
+            Slider(value: value, in: range, step: 0.5)
+                .disabled(!enabled)
+            Text(String(format: "%.1f", value.wrappedValue))
+                .font(.callout.monospacedDigit())
+                .foregroundStyle(enabled ? .primary : .secondary)
+                .frame(width: 34, alignment: .trailing)
         }
     }
 }

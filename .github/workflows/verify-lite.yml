@@ -1,0 +1,66 @@
+name: Verify Build (Lite, No Models)
+
+# Manual-only: builds the candidate-panel UI changes into an installable .app without the heavy
+# torch model distillation or the .imepack cartridges. Reuses the published lite bundle's dict and
+# resources, swaps in the freshly built binary, and keeps the result as a downloadable artifact.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-lite:
+    runs-on: macos-15
+    env:
+      UPSTREAM_LITE_URL: https://github.com/tyrchen/chime/releases/download/v0.27.0/Chime-app-v0.27.0-macos-arm64.zip
+      UPSTREAM_LITE_SHA256: 068d22f71635336bf66663e45b6357a2331c5182aa7e241c70f6db04441d4f69
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        run: rustup toolchain install stable --profile minimal
+
+      - name: Rust unit tests (config layer, no neural features)
+        run: cargo test -p chime-core --lib --no-default-features config::
+
+      # swift-build compiles chime-ffi + the Swift release binary. It does NOT depend on
+      # build-core-dict, so no torch distillation and no .imepack packing happen here.
+      - name: Build Swift binary (chime-ffi + ChimeIME)
+        run: make swift-build
+
+      - name: Download published lite bundle (dict + resources)
+        run: |
+          curl -sL --retry 3 -o /tmp/upstream-lite.zip "$UPSTREAM_LITE_URL"
+          echo "$UPSTREAM_LITE_SHA256  /tmp/upstream-lite.zip" | shasum -a 256 -c -
+
+      - name: Assemble lite .app with the freshly built binary
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/lite && cd /tmp/lite
+          ditto -x -k /tmp/upstream-lite.zip .
+          APP=$(find . -maxdepth 2 -name 'Chime.app' | head -1)
+          test -n "$APP" || { echo "FATAL: Chime.app not found in upstream zip"; exit 1; }
+          test -f "$APP/Contents/Resources/core.imedict" || { echo "FATAL: core.imedict missing"; exit 1; }
+
+          # Swap in the binary built from this branch.
+          cp "$GITHUB_WORKSPACE/macos/.build/release/ChimeIME" "$APP/Contents/MacOS/Chime"
+
+          # Re-sign ad-hoc (no Developer ID on the runner); required after replacing the binary.
+          xattr -cr "$APP"
+          codesign --force --deep --entitlements "$GITHUB_WORKSPACE/macos/Resources/Chime.entitlements" --sign - "$APP"
+          codesign --verify --deep --strict --verbose=2 "$APP"
+
+          # The bundled binary must not drag in the macOS 26+/15.4+ only stdio shim.
+          ! otool -L "$APP/Contents/MacOS/Chime" | grep -q libswift_stdio || { echo "FATAL: links libswift_stdio"; exit 1; }
+
+          cd /tmp/lite
+          COPYFILE_DISABLE=1 ditto -c -k --norsrc --noextattr --keepParent "$APP" /tmp/Chime-lite-verify.zip
+
+      - name: Upload installable .app artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Chime-lite-verify
+          path: /tmp/Chime-lite-verify.zip
+          if-no-files-found: error
