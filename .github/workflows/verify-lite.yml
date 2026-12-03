@@ -1,10 +1,7 @@
 name: Verify Build (Lite, No Models)
 
-# Manual or push-triggered: builds the candidate-panel UI changes into an installable .app without
-# the heavy torch model distillation or the .imepack cartridges. Reuses the published lite bundle's
-# dict and resources, swaps in the freshly built binary, and keeps the result as an artifact.
-# `push` is scoped to this feature branch because workflow_dispatch needs the file on the default
-# branch, which it is not.
+# Builds these UI changes into an installable .app, skipping model distillation and .imepack packing.
+# Push-triggered and branch-scoped: workflow_dispatch needs this file on the default branch.
 on:
   workflow_dispatch:
   push:
@@ -50,6 +47,14 @@ jobs:
 
           # Swap in the binary built from this branch.
           cp "$GITHUB_WORKSPACE/macos/.build/release/ChimeIME" "$APP/Contents/MacOS/Chime"
+
+          # Marker file, not Info.plist: the reused bundle is also 0.27.0 and must stay comparable.
+          {
+            echo "branch=$(git -C "$GITHUB_WORKSPACE" rev-parse --abbrev-ref HEAD)"
+            echo "commit=$(git -C "$GITHUB_WORKSPACE" rev-parse --short HEAD)"
+            echo "built_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            echo "run=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          } > "$APP/Contents/Resources/VERIFY_BUILD_INFO.txt"
 
           # Re-sign ad-hoc (no Developer ID on the runner); required after replacing the binary.
           xattr -cr "$APP"
