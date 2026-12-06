@@ -482,6 +482,7 @@ public final class ChimeEngineBridge {
         var lastCaretRect: NSRect
         var hasObservedCaret: Bool
         var hadMarkedPreedit: Bool
+        var inInlineEnglishWord: Bool
         weak var lastClientObject: AnyObject?
     }
 
@@ -1126,6 +1127,7 @@ public final class ChimeEngineBridge {
             lastCaretRect: NSRect(x: mouse.x, y: mouse.y - 18, width: 1, height: 18),
             hasObservedCaret: false,
             hadMarkedPreedit: false,
+            inInlineEnglishWord: false,
             lastClientObject: client
         )
     }
@@ -1155,11 +1157,26 @@ public final class ChimeEngineBridge {
         keyOrMouseDuringShift = true
     }
 
+    public func isMidInlineEnglishWord(controllerKey: ObjectIdentifier) -> Bool {
+        slots[controllerKey]?.inInlineEnglishWord ?? false
+    }
+
+    public func setInInlineEnglishWord(controllerKey: ObjectIdentifier, value: Bool) {
+        if var slot = slots[controllerKey] {
+            slot.inInlineEnglishWord = value
+            slots[controllerKey] = slot
+        }
+    }
+
     /// Tears down any active composition before passing a `Command` shortcut straight to the host.
     /// Returns `true` only if the caller must also clear marked text on the `IMKTextInput` client;
     /// when idle, performs ZERO IMK client IPC so non-native shortcut dispatchers (e.g. Qt/Telegram
     /// `Cmd+W`) receive the event untouched.
     public func clearActiveCompositionForShortcut(controllerKey: ObjectIdentifier) -> Bool {
+        setInInlineEnglishWord(controllerKey: controllerKey, value: false)
+        // Pure in-process Rust call (zero IMK IPC): clear stale `left_context` so Cmd+A/V/X/Z
+        // never leaks a prior Chinese character into Pangu auto-spacing on the next English key.
+        syncSurroundingContext(controllerKey: controllerKey, leftContext: "")
         let hadMarked = hadMarkedPreedit(for: controllerKey)
         let panelVisible = CandidatePanel.shared.isVisible
         guard hadMarked || panelVisible else { return false }
@@ -1171,6 +1188,7 @@ public final class ChimeEngineBridge {
     }
 
     public func commitComposition(controllerKey: ObjectIdentifier) {
+        setInInlineEnglishWord(controllerKey: controllerKey, value: false)
         guard let slot = slots[controllerKey], let handle, slot.sessionId != 0 else { return }
         let rawPtr = chime_commit_composition(handle, slot.sessionId)
         let resp = decodeAndFree(rawPtr)
