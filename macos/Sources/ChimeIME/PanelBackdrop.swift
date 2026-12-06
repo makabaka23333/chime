@@ -86,7 +86,6 @@ public final class PanelBackdrop {
     private enum Metrics {
         static let borderWidth: CGFloat = 0.75
         static let borderAlpha: CGFloat = 0.35
-        static let innerRadiusFloor: CGFloat = 2.0
     }
 
     private let bleedContainer = BleedContainer()
@@ -195,19 +194,32 @@ public final class PanelBackdrop {
     // MARK: - Resolved geometry (read-only; clamping is never written back)
 
     public func resolvedPanelRadius(contentHeight: CGFloat) -> CGFloat {
-        clamped(appearance.panelRadius, height: contentHeight, factor: panelRadiusFactor)
+        // Glass has no `cornerCurve` and draws its own continuous shape, so its budget stays height/2.
+        CandidateAppearance.clampedRadius(
+            appearance.panelRadius,
+            height: contentHeight,
+            continuous: backdropKind != .glass && appearance.continuousCorners
+        )
     }
 
     public func resolvedCellRadius(cellHeight: CGFloat) -> CGFloat {
         // Derived radii read the dialed panel radius, never the height-clamped one.
-        let base = max(appearance.panelRadius - appearance.paddingV, Metrics.innerRadiusFloor)
-        return clamped(base, height: cellHeight, factor: layerRadiusFactor)
+        CandidateAppearance.cellRadius(
+            panelRadius: appearance.panelRadius,
+            paddingV: appearance.paddingV,
+            cellHeight: cellHeight,
+            continuous: appearance.continuousCorners
+        )
     }
 
     public func resolvedBadgeRadius(cellHeight: CGFloat, badgeHeight: CGFloat) -> CGFloat {
-        let inset = appearance.paddingV + (cellHeight - badgeHeight) / 2
-        let base = max(appearance.panelRadius - inset, Metrics.innerRadiusFloor)
-        return clamped(base, height: badgeHeight, factor: layerRadiusFactor)
+        CandidateAppearance.badgeRadius(
+            panelRadius: appearance.panelRadius,
+            paddingV: appearance.paddingV,
+            cellHeight: cellHeight,
+            badgeHeight: badgeHeight,
+            continuous: appearance.continuousCorners
+        )
     }
 
     // MARK: - Backdrop construction
@@ -355,21 +367,4 @@ public final class PanelBackdrop {
         }
     }
 
-    // MARK: - Corner math
-
-    /// A rect cannot show an arc taller than half its height; a continuous curve costs `factor` times that.
-    private func clamped(_ radius: CGFloat, height: CGFloat, factor: CGFloat) -> CGFloat {
-        let cap = floor(height / (2 * factor))
-        return min(max(0, radius), max(0, cap))
-    }
-
-    /// Glass has no `cornerCurve` and always draws its own continuous shape, so its budget stays `height / 2`.
-    private var panelRadiusFactor: CGFloat {
-        backdropKind == .glass ? 1 : layerRadiusFactor
-    }
-
-    /// Host-drawn cells and badges follow the continuous-curve toggle, unlike glass.
-    private var layerRadiusFactor: CGFloat {
-        appearance.continuousCorners ? CALayer.cornerCurveExpansionFactor(.continuous) : 1
-    }
 }

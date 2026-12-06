@@ -321,8 +321,22 @@ struct ChimeSettingsView: View {
                     let activePalette = CandidateThemePalette.resolve(config.candidate_theme)
                     let previewFont = CGFloat(min(22, max(13, config.candidate_font_size)))
                     let previewItems = ["清风", "轻风", "清丰", "青峰", "晴风"]
-                    // 内层圆角 = 面板圆角 − 上下边距，保底 2 pt；与宿主面板派生规则同源。
-                    let previewCellRadius = max(2, config.candidate_panel_radius - config.candidate_padding_v)
+                    // 圆角必须过宿主的同一套高度夹取，否则预览画出的圆角约是实际的两倍。
+                    let previewCellHeight = CandidateAppearance.cellHeight(fontSize: previewFont)
+                    let previewCellRadius = CandidateAppearance.cellRadius(
+                        panelRadius: config.candidate_panel_radius,
+                        paddingV: config.candidate_padding_v,
+                        cellHeight: previewCellHeight
+                    )
+                    let previewGlass = config.candidate_material == "glass"
+                        && ProcessInfo.processInfo.isOperatingSystemAtLeast(
+                            OperatingSystemVersion(majorVersion: 26, minorVersion: 0, patchVersion: 0)
+                        )
+                    let previewPanelRadius = CandidateAppearance.clampedRadius(
+                        config.candidate_panel_radius,
+                        height: previewCellHeight + 2 * config.candidate_padding_v,
+                        continuous: !previewGlass
+                    )
                     // 格内边距随字号缩放，与宿主 buildCandidateCell 同源。
                     let previewCellInset = max(7.0, round(previewFont * 0.45))
                     HStack(spacing: 6) {
@@ -346,7 +360,7 @@ struct ChimeSettingsView: View {
                     .padding(.horizontal, config.candidate_padding_h)
                     .padding(.vertical, config.candidate_padding_v)
                     .background(
-                        RoundedRectangle(cornerRadius: config.candidate_panel_radius)
+                        RoundedRectangle(cornerRadius: previewPanelRadius)
                             .fill(
                                 (activePalette == .system || activePalette == .appleNative)
                                     ? Color(nsColor: .windowBackgroundColor).opacity(0.92)
@@ -354,7 +368,7 @@ struct ChimeSettingsView: View {
                             )
                     )
                     .overlay(
-                        RoundedRectangle(cornerRadius: config.candidate_panel_radius)
+                        RoundedRectangle(cornerRadius: previewPanelRadius)
                             .stroke(Color(nsColor: activePalette.borderColor), lineWidth: 0.75)
                     )
                     .shadow(color: .black.opacity(0.06), radius: 4, y: 1)

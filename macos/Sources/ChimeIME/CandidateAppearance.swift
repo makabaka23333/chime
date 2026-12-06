@@ -9,12 +9,56 @@ enum CandidateAppearance {
     /// derives the badge radius from how far it sits inside the panel edge.
     static let badgeHeight: CGFloat = 20
 
+    /// Floor for derived inner radii, so a large `paddingV` cannot collapse them to a sharp corner.
+    static let innerRadiusFloor: CGFloat = 2
+
     static func make(from config: ChimeConfigDTO) -> PanelAppearance {
         PanelAppearance(
             material: CandidateMaterialKind(rawValue: config.candidate_material) ?? .vibrancy,
             panelRadius: CGFloat(config.candidate_panel_radius),
             paddingV: CGFloat(config.candidate_padding_v),
             paddingH: CGFloat(config.candidate_padding_h)
+        )
+    }
+
+    /// An arc cannot exceed half the rect's height, and a continuous curve shoulders `factor` times
+    /// wider than the radius it is given. The settings preview and the live panel both clamp through
+    /// here; without the shared cap the preview shows roughly double the radius actually drawn.
+    static func clampedRadius(_ radius: CGFloat, height: CGFloat, continuous: Bool) -> CGFloat {
+        let factor: CGFloat = continuous ? CALayer.cornerCurveExpansionFactor(.continuous) : 1
+        let cap = floor(height / (2 * factor))
+        return min(max(0, radius), max(0, cap))
+    }
+
+    static func cellHeight(fontSize: CGFloat) -> CGFloat {
+        ceil(fontSize * 1.48) + 8.0
+    }
+
+    static func cellRadius(
+        panelRadius: CGFloat,
+        paddingV: CGFloat,
+        cellHeight: CGFloat,
+        continuous: Bool = true
+    ) -> CGFloat {
+        clampedRadius(
+            max(panelRadius - paddingV, innerRadiusFloor),
+            height: cellHeight,
+            continuous: continuous
+        )
+    }
+
+    static func badgeRadius(
+        panelRadius: CGFloat,
+        paddingV: CGFloat,
+        cellHeight: CGFloat,
+        badgeHeight: CGFloat,
+        continuous: Bool = true
+    ) -> CGFloat {
+        let inset = paddingV + (cellHeight - badgeHeight) / 2
+        return clampedRadius(
+            max(panelRadius - inset, innerRadiusFloor),
+            height: badgeHeight,
+            continuous: continuous
         )
     }
 }
