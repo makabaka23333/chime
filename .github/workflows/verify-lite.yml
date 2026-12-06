@@ -17,8 +17,9 @@ jobs:
     # the glass symbol is weak-linked and the app still installs on macOS 14+.
     runs-on: macos-26
     env:
-      UPSTREAM_LITE_URL: https://github.com/tyrchen/chime/releases/download/v0.27.0/Chime-app-v0.27.0-macos-arm64.zip
-      UPSTREAM_LITE_SHA256: 068d22f71635336bf66663e45b6357a2331c5182aa7e241c70f6db04441d4f69
+      UPSTREAM_LITE_URL: https://github.com/tyrchen/chime/releases/download/v0.31.0/Chime-app-v0.31.0-macos-arm64.zip
+      # From the v0.31.0 Release API `digest` field; the shasum check below is the real gate.
+      UPSTREAM_LITE_SHA256: 38bf2539017d22175c69e09f8f818b23d03f21eb154d3c5a290cf031c39e8f75
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -52,7 +53,7 @@ jobs:
           # Swap in the binary built from this branch.
           cp "$GITHUB_WORKSPACE/macos/.build/release/ChimeIME" "$APP/Contents/MacOS/Chime"
 
-          # Marker file, not Info.plist: the reused bundle is also 0.27.0 and must stay comparable.
+          # Marker file, not Info.plist: the reused bundle is also 0.31.0 and must stay comparable.
           {
             echo "branch=$(git -C "$GITHUB_WORKSPACE" rev-parse --abbrev-ref HEAD)"
             echo "commit=$(git -C "$GITHUB_WORKSPACE" rev-parse --short HEAD)"
