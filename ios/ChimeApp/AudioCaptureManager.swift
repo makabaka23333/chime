@@ -29,15 +29,22 @@ final class AudioCaptureManager {
         return granted
     }
 
-    func startRecording(onPCM: @escaping @Sendable ([Float]) -> Void) async -> Bool {
+    func startRecording(
+        onRawBuffer: (@Sendable (AVAudioPCMBuffer) -> Void)? = nil,
+        onPCM: @escaping @Sendable ([Float]) -> Void
+    ) async -> Bool {
         errorMessage = nil
         guard await requestPermissionIfNeeded() else { return false }
 
         do {
             let session = AVAudioSession.sharedInstance()
-            // Use `.default` mode (not `.measurement`) so iOS enables natural microphone gain
-            // for speech capture & vivid real-time waveform metering.
-            try session.setCategory(.record, mode: .default, options: [.duckOthers])
+            // Match `BackgroundVoiceDaemon`'s `.playAndRecord` category so foreground capture and
+            // background keepalive never thrash `AVAudioSession` categories!
+            try session.setCategory(
+                .playAndRecord,
+                mode: .default,
+                options: [.mixWithOthers, .defaultToSpeaker, .allowBluetoothHFP]
+            )
             try session.setPreferredSampleRate(16_000)
             try session.setActive(true, options: .notifyOthersOnDeactivation)
 
@@ -69,6 +76,7 @@ final class AudioCaptureManager {
                 hwFormat: hwFormat,
                 converter: converter,
                 targetFormat: targetFormat,
+                onRawBuffer: onRawBuffer,
                 onPCM: onPCM
             ) { [weak self] level in
                 Task { @MainActor [weak self] in
@@ -93,14 +101,16 @@ final class AudioCaptureManager {
         }
     }
 
-    func stopRecording() {
+    func stopRecording(deactivateSession: Bool = true) {
         elapsedTimer?.invalidate()
         elapsedTimer = nil
         if engine.isRunning {
             engine.inputNode.removeTap(onBus: 0)
             engine.stop()
         }
-        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        if deactivateSession {
+            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        }
         isRecording = false
         currentLevel = 0
         smoothedLevel = 0
@@ -133,10 +143,12 @@ final class AudioCaptureManager {
         hwFormat: AVAudioFormat,
         converter: AVAudioConverter?,
         targetFormat: AVAudioFormat,
+        onRawBuffer: (@Sendable (AVAudioPCMBuffer) -> Void)?,
         onPCM: @escaping @Sendable ([Float]) -> Void,
         onLevel: @escaping @Sendable (Float) -> Void
     ) {
         inputNode.installTap(onBus: 0, bufferSize: 1024, format: hwFormat) { buffer, _ in
+            onRawBuffer?(buffer)
             let samples = Self.convertTo16kMono(buffer: buffer, converter: converter, targetFormat: targetFormat)
             guard !samples.isEmpty else { return }
             let level = Self.computeRMSLevel(samples)

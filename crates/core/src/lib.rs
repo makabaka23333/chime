@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 
 pub mod config;
+pub mod datetime;
 pub mod emoji;
 pub mod key;
 pub mod personalize;
@@ -15,12 +16,14 @@ mod voice_bridge;
 use std::{
     collections::{HashMap, VecDeque},
     path::{Path, PathBuf},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
 #[cfg(feature = "neural-mlx")]
 use chime_decoder::apply_anti_jitter_freeze_window;
-use chime_decoder::{Candidate, DecodeContext, IncrementalDecodeCache, LatticeDecoder, MatchKind};
+pub use chime_decoder::{Candidate, NeuralReranker};
+use chime_decoder::{DecodeContext, IncrementalDecodeCache, LatticeDecoder, MatchKind};
 use chime_lexicon::{
     CompiledDictBuilder, EnglishEditKind, Lexicon, TypingSample, UserStore,
     import_macos_text_replacements, parse_bdict_bytes, parse_rime_dict_yaml, parse_scel_bytes,
@@ -191,6 +194,10 @@ struct InputSession {
     all_candidates: Vec<Candidate>,
     selected_global_idx: usize,
     grid_expanded: bool,
+    /// True once the user explicitly interacts with the candidate bar (arrow keys, Tab, paging,
+    /// grid expansion, or picking a partial prefix) in the current composition — locks candidates
+    /// so background neural rerankers NEVER rewrite or swap out a manually selected word.
+    user_touched_candidates: bool,
     ghost_suggestion: Option<String>,
     ghost_dismissed: bool,
     /// Optional untyped prefix/verse completion (`MatchKind::Completion`) extracted strictly OUT
@@ -247,6 +254,7 @@ impl InputSession {
             all_candidates: Vec::new(),
             selected_global_idx: 0,
             grid_expanded: false,
+            user_touched_candidates: false,
             ghost_suggestion: None,
             ghost_dismissed: false,
             tab_completion: None,
@@ -298,6 +306,7 @@ impl InputSession {
         self.tab_completion = None;
         self.selected_global_idx = 0;
         self.grid_expanded = false;
+        self.user_touched_candidates = false;
         self.typo_rollback_prev_idx = None;
         self.decode_cache.clear();
         #[cfg(feature = "neural-mlx")]
@@ -1131,11 +1140,14 @@ impl ChimeEngine {
                 continue;
             };
             // Drop stale reranks from earlier keystrokes, or freeze the entire bar once the user
-            // has moved their selection cursor or expanded the 5x5 grid (WYSIWYG lock!).
+            // has interacted with candidates, moved their cursor, picked a partial prefix, or
+            // expanded the 5x5 grid (strict WYSIWYG lock!).
             if sess.generation_id != res.generation_id
                 || sess.all_candidates.is_empty()
                 || sess.selected_global_idx != 0
                 || sess.grid_expanded
+                || sess.user_touched_candidates
+                || !sess.partial_prefix.is_empty()
             {
                 continue;
             }
@@ -1176,6 +1188,15 @@ impl ChimeEngine {
                 apply_anti_jitter_freeze_window(&displayed, full_part, res.elapsed_ms, freeze_ms);
             let is_dev = UserStore::is_developer_app(&sess.app_bundle_id);
             let raw_buf = sess.raw_buffer.clone();
+            let now_dt_secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            datetime::inject_date_time_candidates(
+                &mut sess.all_candidates,
+                &raw_buf,
+                now_dt_secs,
+                self.config.date_time_shortcuts,
+            );
             emoji::inject_emoji_and_kaomoji(
                 &mut sess.all_candidates,
                 &raw_buf,
@@ -1203,6 +1224,8 @@ impl ChimeEngine {
                 || ra.candidates.is_empty()
                 || self.sessions[pos].selected_global_idx != 0
                 || self.sessions[pos].grid_expanded
+                || self.sessions[pos].user_touched_candidates
+                || !self.sessions[pos].partial_prefix.is_empty()
             {
                 if self.sessions[pos].pending_route_a_gen == Some(ra.generation_id) {
                     self.sessions[pos].pending_route_a_gen = None;
@@ -1224,17 +1247,12 @@ impl ChimeEngine {
                 &displayed,
                 ra.candidates,
             );
-            // Allow Route A to seamlessly upgrade candidate #1 within 280ms of the keystroke
-            // (covering the 115-160ms burst-typing coalesce window plus 15-90ms incremental GPU
-            // beam decode on M1/M2 Air); only freeze #1 if severe contention delayed the reply
-            // beyond that point so the user never mis-commits.
+            // Respect the exact configured anti-jitter freeze window (`freeze_ms`, default 120 ms)
+            // so once the user has paused to read the candidate bar, slot #1 is NEVER swapped out
+            // underneath their eye or finger.
             self.sessions[pos].pending_route_a_gen = None;
-            self.sessions[pos].all_candidates = apply_anti_jitter_freeze_window(
-                &displayed,
-                merged,
-                ra.elapsed_ms,
-                freeze_ms.max(360),
-            );
+            self.sessions[pos].all_candidates =
+                apply_anti_jitter_freeze_window(&displayed, merged, ra.elapsed_ms, freeze_ms);
             self.apply_emoji_suggestions(pos);
             if ra.session_id == session_id {
                 updated_for_target = true;
@@ -1264,6 +1282,179 @@ impl ChimeEngine {
             Some(self.build_snapshot(pos, true, String::new()))
         } else {
             None
+        }
+    }
+
+    /// Re-decodes an active composing session using an external synchronous [`NeuralReranker`]
+    /// (such as iOS `CoreMLMicroReranker` on Apple Neural Engine) to enable mid-sentence
+    /// open-prefix beam guidance, full-sentence neural scoring, and conservative `{的, 地, 得}`
+    /// grammatical particle polish on Top-1 (`RES-150 Wave 11c`).
+    ///
+    /// Returns `None` if `session_id` is missing, `generation_id` is stale, `raw_buffer` is empty,
+    /// the user has already moved the highlight cursor or expanded the grid (PM-24 WYSIWYG lock),
+    /// or `inline_english_mode` is active.
+    pub fn rescore_session_with_external_reranker(
+        &mut self,
+        session_id: u64,
+        generation_id: u64,
+        reranker: &Arc<dyn NeuralReranker>,
+        now_epoch_secs: u64,
+    ) -> Option<EngineResponse> {
+        #[derive(Debug)]
+        struct ArcRerankerAdapter(Arc<dyn NeuralReranker>);
+        impl NeuralReranker for ArcRerankerAdapter {
+            fn score_batch(
+                &self,
+                left_context: &str,
+                app_bundle_id: &str,
+                candidates: &[Candidate],
+            ) -> Vec<f32> {
+                self.0.score_batch(left_context, app_bundle_id, candidates)
+            }
+
+            fn score_open_prefix_batch(
+                &self,
+                left_context: &str,
+                app_bundle_id: &str,
+                candidates: &[Candidate],
+            ) -> Vec<f32> {
+                self.0
+                    .score_open_prefix_batch(left_context, app_bundle_id, candidates)
+            }
+
+            fn score_contextual_open_batch(
+                &self,
+                left_context: &str,
+                app_bundle_id: &str,
+                candidates: &[Candidate],
+            ) -> Vec<f32> {
+                self.0
+                    .score_contextual_open_batch(left_context, app_bundle_id, candidates)
+            }
+        }
+
+        let idx = self.sessions.iter().position(|s| s.id == session_id)?;
+        if self.inline_english_mode
+            || self.sessions[idx].generation_id != generation_id
+            || self.sessions[idx].raw_buffer.is_empty()
+            || self.sessions[idx].all_candidates.is_empty()
+            || self.sessions[idx].selected_global_idx != 0
+            || self.sessions[idx].grid_expanded
+        {
+            return None;
+        }
+
+        let raw_clone = self.sessions[idx].raw_buffer.clone();
+        let app_clone = self.sessions[idx].app_bundle_id.clone();
+        let effective_left = self.effective_left_context(idx);
+        let touch_hints_clone = self.sessions[idx].touch_hints.clone();
+        let ctx = DecodeContext {
+            left_context: &effective_left,
+            app_bundle_id: &app_clone,
+            scheme: self.config.scheme,
+            fuzzy: self.config.fuzzy,
+            pangu_spacing: self.config.pangu_spacing,
+            uppercase_triggers_english: self.config.uppercase_triggers_english,
+            english_auto_correct: self.config.english_auto_correct,
+            now_epoch_secs,
+            touch_hints: &touch_hints_clone,
+        };
+
+        let guided_decoder =
+            LatticeDecoder::new().with_reranker(Box::new(ArcRerankerAdapter(Arc::clone(reranker))));
+        let mut cands = guided_decoder.decode(&raw_clone, &self.lexicon, &self.user_store, &ctx);
+        if cands.is_empty() {
+            return None;
+        }
+
+        Self::polish_top_candidate_de_particles(
+            &effective_left,
+            &app_clone,
+            reranker.as_ref(),
+            &mut cands,
+        );
+
+        self.sessions[idx].all_candidates = cands;
+        self.inject_live_entity_stage1_matches(idx, &raw_clone);
+        self.sessions[idx].tab_completion =
+            extract_tab_only_completion(&mut self.sessions[idx].all_candidates);
+        self.apply_emoji_suggestions(idx);
+
+        Some(self.build_snapshot(idx, true, String::new()))
+    }
+
+    /// Runs a single batched neural check over `{的, 地, 得}` grammatical particle swaps of the
+    /// Top-1 candidate, promoting a swapped variant only when it beats the original by a strict
+    /// hysteresis margin (`+0.12` scaled nats, preventing false flips).
+    fn polish_top_candidate_de_particles(
+        left_context: &str,
+        app_bundle_id: &str,
+        reranker: &dyn NeuralReranker,
+        cands: &mut Vec<Candidate>,
+    ) {
+        const DE_PARTICLES: [char; 3] = ['的', '地', '得'];
+        const HYSTERESIS_MARGIN: f32 = 0.12;
+        const MAX_VARIANTS: usize = 5;
+
+        let Some(top0) = cands.first() else {
+            return;
+        };
+        if matches!(top0.kind, MatchKind::CodeSwitch | MatchKind::Completion) {
+            return;
+        }
+        let orig_text = top0.text.clone();
+        let chars: Vec<char> = orig_text.chars().collect();
+        let mut variants: Vec<Candidate> = Vec::with_capacity(MAX_VARIANTS + 1);
+        variants.push(top0.clone());
+
+        'outer: for (pos, &ch) in chars.iter().enumerate() {
+            if !DE_PARTICLES.contains(&ch) {
+                continue;
+            }
+            for &alt in &DE_PARTICLES {
+                if alt == ch {
+                    continue;
+                }
+                let mut mutated = chars.clone();
+                mutated[pos] = alt;
+                let text: String = mutated.into_iter().collect();
+                if variants.iter().all(|v| v.text != text) {
+                    let mut cand = top0.clone();
+                    cand.text = text;
+                    variants.push(cand);
+                    if variants.len() > MAX_VARIANTS {
+                        break 'outer;
+                    }
+                }
+            }
+        }
+        if variants.len() <= 1 {
+            return;
+        }
+
+        let scores = reranker.score_batch(left_context, app_bundle_id, &variants);
+        let Some(&base_score) = scores.first() else {
+            return;
+        };
+        if !base_score.is_finite() {
+            return;
+        }
+        let mut best_idx = 0usize;
+        let mut best_score = base_score;
+        for (i, &sc) in scores.iter().enumerate().skip(1) {
+            if sc.is_finite() && sc > best_score {
+                best_score = sc;
+                best_idx = i;
+            }
+        }
+        if best_idx > 0 && (best_score - base_score) >= HYSTERESIS_MARGIN {
+            let mut winner = variants[best_idx].clone();
+            let winner_text = winner.text.clone();
+            // Place the winning variant at Top-1 WITHOUT overwriting/erasing the original Top-1
+            // (so e.g. promoting `得` for `de` keeps `的` immediately accessible at Top-2!).
+            winner.score = cands[0].score + (best_score - base_score);
+            cands.retain(|c| c.text != winner_text);
+            cands.insert(0, winner);
         }
     }
 
@@ -1313,7 +1504,7 @@ impl ChimeEngine {
 
         self.sessions[idx].inline_english_mode = self.inline_english_mode;
         if self.inline_english_mode {
-            return self.handle_inline_english_key(idx, event);
+            return self.handle_inline_english_key(idx, event, now_epoch_secs);
         }
 
         let ch = event.ascii_char;
@@ -1627,10 +1818,12 @@ impl ChimeEngine {
                     } else {
                         self.sessions[idx].selected_global_idx = (cur + 1) % total;
                     }
+                    self.sessions[idx].user_touched_candidates = true;
                     return Some(self.build_snapshot(idx, true, String::new()));
                 }
             }
             VirtualKey::Down if total > 0 => {
+                self.sessions[idx].user_touched_candidates = true;
                 if !grid && total > page_size {
                     self.sessions[idx].grid_expanded = true;
                 } else if grid {
@@ -1644,6 +1837,7 @@ impl ChimeEngine {
                 return Some(self.build_snapshot(idx, true, String::new()));
             }
             VirtualKey::Up if total > 0 => {
+                self.sessions[idx].user_touched_candidates = true;
                 let cur = self.sessions[idx].selected_global_idx;
                 if grid {
                     if cur < 5 {
@@ -1658,16 +1852,19 @@ impl ChimeEngine {
                 return Some(self.build_snapshot(idx, true, String::new()));
             }
             VirtualKey::Right if total > 0 => {
+                self.sessions[idx].user_touched_candidates = true;
                 self.sessions[idx].selected_global_idx =
                     (self.sessions[idx].selected_global_idx + 1) % total;
                 return Some(self.build_snapshot(idx, true, String::new()));
             }
             VirtualKey::Left if total > 0 => {
+                self.sessions[idx].user_touched_candidates = true;
                 let cur = self.sessions[idx].selected_global_idx;
                 self.sessions[idx].selected_global_idx = if cur == 0 { total - 1 } else { cur - 1 };
                 return Some(self.build_snapshot(idx, true, String::new()));
             }
             VirtualKey::PageDown if total > page_size => {
+                self.sessions[idx].user_touched_candidates = true;
                 let next_page =
                     ((self.sessions[idx].selected_global_idx / page_size) + 1) * page_size;
                 self.sessions[idx].selected_global_idx =
@@ -1675,6 +1872,7 @@ impl ChimeEngine {
                 return Some(self.build_snapshot(idx, true, String::new()));
             }
             VirtualKey::PageUp if total > page_size => {
+                self.sessions[idx].user_touched_candidates = true;
                 let cur_page = self.sessions[idx].selected_global_idx / page_size;
                 self.sessions[idx].selected_global_idx = cur_page.saturating_sub(1) * page_size;
                 return Some(self.build_snapshot(idx, true, String::new()));
@@ -1690,11 +1888,13 @@ impl ChimeEngine {
             || (self.config.bracket_paging && ch == b'[')
             || (self.config.comma_period_paging && ch == b',');
         if is_next_page_key && total > page_size {
+            self.sessions[idx].user_touched_candidates = true;
             let next_page = ((self.sessions[idx].selected_global_idx / page_size) + 1) * page_size;
             self.sessions[idx].selected_global_idx = if next_page < total { next_page } else { 0 };
             return Some(self.build_snapshot(idx, true, String::new()));
         }
         if is_prev_page_key && total > page_size {
+            self.sessions[idx].user_touched_candidates = true;
             let cur_page = self.sessions[idx].selected_global_idx / page_size;
             self.sessions[idx].selected_global_idx = cur_page.saturating_sub(1) * page_size;
             return Some(self.build_snapshot(idx, true, String::new()));
@@ -1920,7 +2120,10 @@ impl ChimeEngine {
         );
 
         #[cfg(feature = "neural-mlx")]
-        if let Some(worker) = &self.async_reranker {
+        if !self.sessions[idx].user_touched_candidates
+            && self.sessions[idx].partial_prefix.is_empty()
+            && let Some(worker) = &self.async_reranker
+        {
             match self.dispatch_route_a(
                 worker,
                 self.sessions[idx].id,
@@ -2053,6 +2256,15 @@ impl ChimeEngine {
     fn apply_emoji_suggestions(&mut self, idx: usize) {
         let raw = self.sessions[idx].raw_buffer.clone();
         let is_dev = UserStore::is_developer_app(&self.sessions[idx].app_bundle_id);
+        let now_dt_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        datetime::inject_date_time_candidates(
+            &mut self.sessions[idx].all_candidates,
+            &raw,
+            now_dt_secs,
+            self.config.date_time_shortcuts,
+        );
         emoji::inject_emoji_and_kaomoji(
             &mut self.sessions[idx].all_candidates,
             &raw,
@@ -2386,7 +2598,7 @@ impl ChimeEngine {
         } else {
             Vec::new()
         };
-        overflow.truncate(6);
+        overflow.truncate(24);
         merged_full.extend(middle_partial);
         merged_full.extend(overflow);
         merged_full.extend(raw_fallback);
@@ -2506,7 +2718,7 @@ impl ChimeEngine {
             } else {
                 Vec::new()
             };
-            overflow.truncate(6);
+            overflow.truncate(24);
             full.extend(middle);
             full.extend(overflow);
             full.extend(raw);
@@ -2616,21 +2828,22 @@ impl ChimeEngine {
         now_epoch_secs: u64,
         allow_route_a_flush: bool,
     ) -> EngineResponse {
-        // When blind touch-typing commits candidate #0 via Space/punctuation immediately after the
-        // final letter (`<= 180 ms` pause, before the user paused to read Stage-1) while the final
-        // Route-A neural decode is still coalescing, wake the coalesce sleep and wait briefly
-        // (`<= 140 ms`). Explicit number-key/mouse selection (`allow_route_a_flush == false`) or
-        // pausing `> 180 ms` to read the candidate bar NEVER alters the visible selection!
+        // Only allow a fast Route-A flush when blind touch-typing hits Space/punctuation
+        // immediately (`<= 80 ms`) AND the user has NOT touched the candidate bar or selected any
+        // partial prefix. Any manual selection, navigation, or visible pause commits strictly
+        // WYSIWYG!
         #[cfg(not(feature = "neural-mlx"))]
         let _ = allow_route_a_flush;
         #[cfg(feature = "neural-mlx")]
         if allow_route_a_flush
             && global_idx == 0
+            && !self.sessions[idx].user_touched_candidates
+            && self.sessions[idx].partial_prefix.is_empty()
             && !self.sessions[idx].raw_buffer.is_empty()
             && self.sessions[idx].pending_route_a_gen == Some(self.sessions[idx].generation_id)
             && self.sessions[idx]
                 .last_recompute_at
-                .is_some_and(|t| t.elapsed() <= Duration::from_millis(180))
+                .is_some_and(|t| t.elapsed() <= Duration::from_millis(80))
         {
             self.sessions[idx].pending_route_a_gen = None;
             let session_id = self.sessions[idx].id;
@@ -2678,6 +2891,7 @@ impl ChimeEngine {
             let app_id = self.sessions[idx].app_bundle_id.clone();
             self.user_store
                 .record_commit(&prefix_keys, &chosen.text, &app_id, now_epoch_secs);
+            self.sessions[idx].user_touched_candidates = true;
             self.sessions[idx].partial_prefix.push_str(&chosen.text);
             self.sessions[idx].raw_buffer.drain(..consume);
             let hint_consume = consume.min(self.sessions[idx].touch_hints.len());
@@ -2717,39 +2931,44 @@ impl ChimeEngine {
         final_text.push_str(&chosen.text);
         let app_id = self.sessions[idx].app_bundle_id.clone();
 
-        if global_idx > 0
-            && let Some(top_rejected) = self.sessions[idx].all_candidates.first()
-            && top_rejected.consumed_bytes == chosen.consumed_bytes
-        {
-            self.user_store.record_negative_feedback(
-                &tail_reading,
-                &top_rejected.text,
-                &chosen.text,
-            );
-            // 1-correction instant cross-modal promotion: when the user explicitly selects a
-            // non-#1 high-information entity on keyboard, immediately promote it to the shared
-            // live entity bus so BOTH Keyboard and Voice recall it on the very next turn (`0 ms`).
-            if voice_bridge::is_high_information_entity(&self.lexicon, &final_text) {
-                let _ = self.promote_live_entity(&final_text);
-            }
-        } else if let Some((prev_reading, prev_word)) = &self.sessions[idx].last_auto_committed
-            && *prev_reading == full_keys
-            && *prev_word != final_text
-        {
-            self.user_store
-                .record_negative_feedback(&full_keys, prev_word, &final_text);
-            if voice_bridge::is_high_information_entity(&self.lexicon, &final_text) {
-                let _ = self.promote_live_entity(&final_text);
-            }
-        }
-
         let learn_key = if full_keys.is_empty() {
             &tail_reading
         } else {
             &full_keys
         };
-        self.user_store
-            .record_commit(learn_key, &final_text, &app_id, now_epoch_secs);
+        let is_ephemeral_dt =
+            datetime::is_ephemeral_date_time_expansion(&tail_reading, &chosen.text);
+        if !is_ephemeral_dt {
+            if global_idx > 0
+                && let Some(top_rejected) = self.sessions[idx].all_candidates.first()
+                && top_rejected.consumed_bytes == chosen.consumed_bytes
+            {
+                self.user_store.record_negative_feedback(
+                    &tail_reading,
+                    &top_rejected.text,
+                    &chosen.text,
+                );
+                // 1-correction instant cross-modal promotion: when the user explicitly selects a
+                // non-#1 high-information entity on keyboard, immediately promote it to the shared
+                // live entity bus so BOTH Keyboard and Voice recall it on the very next turn
+                // (`0 ms`).
+                if voice_bridge::is_high_information_entity(&self.lexicon, &final_text) {
+                    let _ = self.promote_live_entity(&final_text);
+                }
+            } else if let Some((prev_reading, prev_word)) = &self.sessions[idx].last_auto_committed
+                && *prev_reading == full_keys
+                && *prev_word != final_text
+            {
+                self.user_store
+                    .record_negative_feedback(&full_keys, prev_word, &final_text);
+                if voice_bridge::is_high_information_entity(&self.lexicon, &final_text) {
+                    let _ = self.promote_live_entity(&final_text);
+                }
+            }
+
+            self.user_store
+                .record_commit(learn_key, &final_text, &app_id, now_epoch_secs);
+        }
 
         // Implicit post-voice keyboard correction feedback: if within 60s of a voice commit the
         // user types a phonetically matching replacement word (`受精体` -> Backspace + `瘦金体`),
@@ -3123,7 +3342,12 @@ impl ChimeEngine {
     }
 
     #[allow(clippy::too_many_lines)]
-    fn handle_inline_english_key(&mut self, idx: usize, event: KeyEvent) -> EngineResponse {
+    fn handle_inline_english_key(
+        &mut self,
+        idx: usize,
+        event: KeyEvent,
+        now_epoch_secs: u64,
+    ) -> EngineResponse {
         let ch = event.ascii_char;
         let base_unhandled = EngineResponse {
             handled: false,
@@ -3169,10 +3393,15 @@ impl ChimeEngine {
 
         // 2. Navigation / special keys clear token tracking.
         if ch == 0 {
-            self.sessions[idx].clear_en_tracking();
             if event.virtual_key() == VirtualKey::Return {
+                let typed_word = std::mem::take(&mut self.sessions[idx].en_word_buffer);
+                let was_tainted = std::mem::replace(&mut self.sessions[idx].en_token_tainted, false);
+                if !was_tainted && !typed_word.is_empty() {
+                    self.learn_inline_english_word(idx, &typed_word, now_epoch_secs);
+                }
                 self.sessions[idx].record_emitted_text("\n");
             }
+            self.sessions[idx].clear_en_tracking();
             return base_unhandled;
         }
 
@@ -3213,7 +3442,8 @@ impl ChimeEngine {
             return base_unhandled;
         }
 
-        // 4. Word-boundary delimiters (`Space` or sentence punctuation) trigger spelling check.
+        // 4. Word-boundary delimiters (`Space` or sentence punctuation) trigger spelling check
+        //    and cross-modal personal English entity learning (non-secure, untainted tokens only).
         if matches!(ch, b' ' | b',' | b'.' | b'!' | b'?' | b';' | b':') {
             self.sessions[idx].en_last_autocorrect = None;
             let typed_word = std::mem::take(&mut self.sessions[idx].en_word_buffer);
@@ -3223,6 +3453,9 @@ impl ChimeEngine {
                     self.try_autocorrect_inline_english(idx, &typed_word, char::from(ch))
             {
                 return auto_resp;
+            }
+            if !was_tainted && !typed_word.is_empty() {
+                self.learn_inline_english_word(idx, &typed_word, now_epoch_secs);
             }
             self.sessions[idx].record_emitted_text(&char::from(ch).to_string());
             return base_unhandled;
@@ -3252,6 +3485,50 @@ impl ChimeEngine {
             self.sessions[idx].record_emitted_text(&char::from(ch).to_string());
         }
         base_unhandled
+    }
+
+    /// Learns high-information technical/proper English words typed in inline English mode
+    /// (`Synapse`, `Capsid`, `Fluor`, `Cilia`, `ligand`, `Kubernetes`, `Chronos`) into persistent
+    /// `user_store` and RAM-only `live_context_entities`, and detects post-voice English phonetic
+    /// repairs (`cineapps`/`Cinaps` -> `Synapse`, `Phlour`/`Flare` -> `Fluor`) within 60 seconds.
+    fn learn_inline_english_word(&mut self, idx: usize, typed_word: &str, now_epoch_secs: u64) {
+        let trimmed = typed_word.trim();
+        if !(3..=24).contains(&trimmed.len()) || !trimmed.bytes().all(|b| b.is_ascii_alphabetic()) {
+            return;
+        }
+        if !voice_bridge::is_high_information_entity(&self.lexicon, trimmed) {
+            return;
+        }
+        let Some(reading) = voice_bridge::derive_entity_reading(trimmed) else {
+            return;
+        };
+        let app_id = self.sessions[idx].app_bundle_id.clone();
+        self.user_store
+            .record_commit(&reading, trimmed, &app_id, now_epoch_secs);
+        let _ = self.promote_live_entity(trimmed);
+
+        if let Some((voice_text, voice_ts)) = self.sessions[idx].last_voice_commit.clone()
+            && now_epoch_secs.saturating_sub(voice_ts) <= 60
+            && let Some(wrong_span) = find_phonetic_repair_span(&voice_text, trimmed)
+        {
+            self.user_store
+                .record_commit(&reading, trimmed, &app_id, now_epoch_secs);
+            self.user_store
+                .record_commit(&reading, trimmed, &app_id, now_epoch_secs);
+            self.user_store
+                .record_negative_feedback(&reading, &wrong_span, trimmed);
+            let now_ms = now_epoch_secs.saturating_mul(1000);
+            let last_voice_log_id = self.sessions[idx].last_voice_log_id;
+            self.user_store.record_timeline_event(
+                now_ms,
+                "keyboard_repair",
+                &app_id,
+                trimmed,
+                &wrong_span,
+                trimmed,
+                last_voice_log_id,
+            );
+        }
     }
 
     fn try_autocorrect_inline_english(
@@ -3520,6 +3797,129 @@ mod tests {
         let resp = engine.process_key(sid, key(b',', 0x2B), 100);
         assert_eq!(resp.committed_text, "你好，");
         assert_eq!(resp.preedit_text, "");
+    }
+
+    #[test]
+    fn test_corner_quotes_commit_preedit_with_or_without_bracket_paging() {
+        for paging in [false, true] {
+            for (ascii, code, quote) in [(b'{', 0x21, "「"), (b'}', 0x1E, "」")] {
+                let mut engine = ChimeEngine::default();
+                let mut cfg = engine.config().clone();
+                cfg.bracket_paging = paging;
+                engine
+                    .update_config(cfg)
+                    .unwrap_or_else(|_| std::process::abort());
+                let sid = engine.create_session("md.obsidian");
+                let shifted = KeyEvent {
+                    shift: true,
+                    ..key(ascii, code)
+                };
+                let idle = engine.process_key(sid, shifted, 100);
+                assert!(idle.handled);
+                assert_eq!(idle.committed_text, quote);
+                assert!(!idle.inline_english_mode);
+                engine.reset_session(sid);
+                for b in *b"nihao" {
+                    let _ = engine.process_key(sid, key(b, 0), 100);
+                }
+                let resp = engine.process_key(sid, shifted, 100);
+                assert!(resp.handled);
+                assert_eq!(resp.committed_text, format!("你好{quote}"));
+                assert_eq!(resp.preedit_text, "");
+                assert_eq!(resp.candidates, [] as [chime_decoder::Candidate; 0]);
+                assert!(!resp.inline_english_mode);
+            }
+        }
+    }
+
+    #[test]
+    fn test_corner_quotes_do_not_page_and_commit_the_highlighted_candidate() {
+        for (ascii, code, quote) in [(b'{', 0x21, "「"), (b'}', 0x1E, "」")] {
+            let mut engine = ChimeEngine::default();
+            let mut cfg = engine.config().clone();
+            cfg.bracket_paging = true;
+            cfg.pangu_spacing = false;
+            engine
+                .update_config(cfg)
+                .unwrap_or_else(|_| std::process::abort());
+            let sid = engine.create_session("md.obsidian");
+            for b in *b"shi" {
+                let _ = engine.process_key(sid, key(b, 0), 100);
+            }
+            let next = engine.process_key(sid, key(b']', 0x1E), 100);
+            assert_eq!(next.page_index, 1);
+            assert_eq!(next.committed_text, "");
+            let prev = engine.process_key(sid, key(b'[', 0x21), 100);
+            assert_eq!(prev.page_index, 0);
+            assert_eq!(prev.committed_text, "");
+            let paged = engine.process_key(sid, key(b']', 0x1E), 100);
+            assert_eq!(paged.page_index, 1);
+            let selected = paged.candidates[paged.highlighted_index].text.clone();
+            let resp = engine.process_key(
+                sid,
+                KeyEvent {
+                    shift: true,
+                    ..key(ascii, code)
+                },
+                100,
+            );
+            assert!(resp.handled);
+            assert_eq!(resp.committed_text, format!("{selected}{quote}"));
+            assert_eq!(resp.preedit_text, "");
+            assert_eq!(resp.candidates, [] as [chime_decoder::Candidate; 0]);
+        }
+    }
+
+    #[test]
+    fn test_corner_quotes_respect_punctuation_and_english_modes() {
+        let mut engine = ChimeEngine::default();
+        let sid = engine.create_session("md.obsidian");
+        assert!(!engine.toggle_punctuation(sid).chinese_punctuation);
+        for (ascii, code) in [(b'{', 0x21), (b'}', 0x1E)] {
+            let event = KeyEvent {
+                shift: true,
+                ..key(ascii, code)
+            };
+            let resp = engine.process_key(sid, event, 100);
+            assert!(!resp.handled);
+            assert_eq!(resp.committed_text, "");
+        }
+        assert!(engine.toggle_punctuation(sid).chinese_punctuation);
+        assert!(engine.toggle_inline_english(sid).inline_english_mode);
+        for (ascii, code) in [(b'{', 0x21), (b'}', 0x1E)] {
+            let event = KeyEvent {
+                shift: true,
+                ..key(ascii, code)
+            };
+            let resp = engine.process_key(sid, event, 100);
+            assert!(!resp.handled);
+            assert_eq!(resp.committed_text, "");
+            assert!(resp.inline_english_mode);
+        }
+        assert!(!engine.toggle_inline_english(sid).inline_english_mode);
+        for (ascii, code, quote) in [(b'{', 0x21, "「"), (b'}', 0x1E, "」")] {
+            let event = KeyEvent {
+                shift: true,
+                ..key(ascii, code)
+            };
+            for bypass in [
+                KeyEvent {
+                    has_command_or_ctrl: true,
+                    ..event
+                },
+                KeyEvent {
+                    secure_input: true,
+                    ..event
+                },
+            ] {
+                let resp = engine.process_key(sid, bypass, 100);
+                assert!(!resp.handled);
+                assert_eq!(resp.committed_text, "");
+            }
+            let resp = engine.process_key(sid, event, 100);
+            assert!(resp.handled);
+            assert_eq!(resp.committed_text, quote);
+        }
     }
 
     #[test]
@@ -4140,6 +4540,39 @@ mod tests {
             !far_future_prompt.contains("你看看") && !far_future_prompt.contains("是不是"),
             "discourse stopwords should not pollute prompt: {far_future_prompt}"
         );
+
+        // Flight-recorder #752/#753/#754/#756: raw ASR OOV hallucinations (`cineapps`, `cannap`)
+        // must NOT self-pollute `user_habits`, whereas typing `Synapse ` in inline English mode
+        // immediately learns `Synapse` AND detects the post-voice English phonetic repair!
+        engine.record_voice_commit(sid, "cineapps还有什么需要去做的事情呢？", 1_710_000_010);
+        assert!(
+            !engine
+                .voice_bias_prompt(sid, 1_710_000_012)
+                .contains("cineapps"),
+            "unverified ASR OOV hallucination must not pollute personal memory"
+        );
+        assert!(is_phonetic_repair_of_voice(
+            "cineapps还有什么需要去做的事情呢？",
+            "Synapse"
+        ));
+        assert!(is_phonetic_repair_of_voice("在Ligang的下面", "ligand"));
+        assert!(is_phonetic_repair_of_voice(
+            "另外，Phlour应用还没有注册到Cilera里面。",
+            "Fluor"
+        ));
+        assert!(is_phonetic_repair_of_voice(
+            "另外，Phlour应用还没有注册到Cilera里面。",
+            "Cilia"
+        ));
+        engine.inline_english_mode = true;
+        for &b in b"Synapse " {
+            let _ = engine.process_key(sid, key(b, 0), 1_710_000_020);
+        }
+        let after_en_type = engine.voice_bias_prompt(sid, 1_710_000_025);
+        assert!(
+            after_en_type.contains("Synapse"),
+            "typed inline English entity `Synapse` must enter voice memory immediately: {after_en_type}"
+        );
     }
 
     #[test]
@@ -4277,5 +4710,63 @@ mod tests {
         );
         let tab_resp = engine.process_key(sid, key(0, 0x30), 300);
         assert_eq!(tab_resp.committed_text, "天生我材必有用");
+    }
+
+    #[test]
+    fn test_polish_de_particles_preserves_original_top1_candidate() {
+        #[derive(Debug)]
+        struct PreferDeVerbReranker;
+        impl NeuralReranker for PreferDeVerbReranker {
+            fn score_batch(
+                &self,
+                _left_context: &str,
+                _app_bundle_id: &str,
+                candidates: &[Candidate],
+            ) -> Vec<f32> {
+                candidates
+                    .iter()
+                    .map(|c| match c.text.as_str() {
+                        "得" | "走得很快" => 1.0,
+                        "的" | "走的很快" => 0.2,
+                        _ => 0.0,
+                    })
+                    .collect()
+            }
+        }
+
+        let make_cand = |text: &str, score: f32| Candidate {
+            text: text.to_string(),
+            consumed_bytes: 2,
+            score,
+            kind: MatchKind::Exact,
+        };
+
+        // Single-char `de`: promoting `得` to Top-1 MUST keep `的` right at Top-2,
+        // NEVER erasing `的` from the candidate list.
+        let mut cands = vec![
+            make_cand("的", 10.0),
+            make_cand("得", 9.0),
+            make_cand("地", 8.0),
+            make_cand("德", 7.0),
+        ];
+        ChimeEngine::polish_top_candidate_de_particles(
+            "说",
+            "com.tencent.xin",
+            &PreferDeVerbReranker,
+            &mut cands,
+        );
+        let texts: Vec<&str> = cands.iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(texts, vec!["得", "的", "地", "德"]);
+
+        // Multi-char phrase: promoting swapped `走得很快` MUST also preserve original `走的很快`.
+        let mut phrase_cands = vec![make_cand("走的很快", 10.0), make_cand("走得很块", 8.0)];
+        ChimeEngine::polish_top_candidate_de_particles(
+            "他",
+            "com.tencent.xin",
+            &PreferDeVerbReranker,
+            &mut phrase_cands,
+        );
+        let phrase_texts: Vec<&str> = phrase_cands.iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(phrase_texts, vec!["走得很快", "走的很快", "走得很块"]);
     }
 }

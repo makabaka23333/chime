@@ -8,6 +8,7 @@
 //! 4-gram repetition loop circuit breaker.
 
 use std::{
+    cell::RefCell,
     collections::{HashMap, HashSet},
     fs,
     path::Path,
@@ -496,11 +497,14 @@ struct RewriteLoraConfig {
     alpha: Option<f32>,
     #[serde(default)]
     scale: Option<f32>,
+    #[serde(default)]
+    supports_self_repair_gate: bool,
 }
 
 struct RawLoraBundle {
     tensors: HashMap<String, Array>,
     scale: f32,
+    supports_self_repair_gate: bool,
 }
 
 fn load_optional_rewrite_lora(model_dir: &Path) -> Result<Option<RawLoraBundle>, RewriteError> {
@@ -508,24 +512,29 @@ fn load_optional_rewrite_lora(model_dir: &Path) -> Result<Option<RawLoraBundle>,
     if !st_path.is_file() {
         return Ok(None);
     }
-    let scale = {
+    let (scale, supports_self_repair_gate) = {
         let cfg_path = model_dir.join("rewrite_lora_config.json");
         if cfg_path.is_file() {
             let bytes = fs::read(&cfg_path).map_err(|e| {
                 RewriteError::InvalidPack(format!("failed to read {}: {e}", cfg_path.display()))
             })?;
             let cfg: RewriteLoraConfig = serde_json::from_slice(&bytes)?;
-            cfg.scale.unwrap_or_else(|| match (cfg.alpha, cfg.rank) {
+            let sc = cfg.scale.unwrap_or_else(|| match (cfg.alpha, cfg.rank) {
                 (Some(a), Some(r)) if r > 0.0 => a / r,
                 _ => 1.0,
-            })
+            });
+            (sc, cfg.supports_self_repair_gate)
         } else {
-            1.0
+            (1.0, false)
         }
     };
     let tensors = Array::load_safetensors(&st_path)
         .map_err(|e| RewriteError::Mlx(format!("failed to load {}: {e}", st_path.display())))?;
-    Ok(Some(RawLoraBundle { tensors, scale }))
+    Ok(Some(RawLoraBundle {
+        tensors,
+        scale,
+        supports_self_repair_gate,
+    }))
 }
 
 fn take_optional_lora(
@@ -654,6 +663,50 @@ impl Qwen3Layer {
     }
 }
 
+/// Decision emitted by [`Qwen3RewriteModel::run_voice_self_repair_gate`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VoiceRepairDecision {
+    /// No spoken self-correction detected (`KEEP` early-exit on token 0).
+    Keep,
+    /// Intra-utterance self-correction applied to the current utterance (`EDIT:<repaired>`).
+    Edit(String),
+    /// Cross-sentence self-correction amending the immediately preceding committed utterance
+    /// (`REPLACE:<repaired_prev>`).
+    ReplacePrev(String),
+    /// Speaker asked to abort/discard the entire utterance (`CANCEL` early-exit on token 0).
+    Cancel,
+}
+
+/// Runs the DES-372 1-token prefill-gated voice self-repair pass on `draft` (and optional
+/// `prev_commit` for unified cross-sentence correction).
+///
+/// Returns `(decision, ttft_ms, total_ms)`.
+fn validate_repaired_span(reference: &str, candidate: &str) -> Option<String> {
+    let cleaned = crate::prompt::strip_conversational_wrapper(reference, candidate.trim());
+    let trimmed = cleaned.trim();
+    let ref_chars = reference.trim().chars().count();
+    let out_chars = trimmed.chars().count();
+    if trimmed.is_empty()
+        || ref_chars == 0
+        || out_chars * 5 < ref_chars
+        || out_chars * 100 > ref_chars * 145 + 24
+    {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+/// Cached prompt KV prefix retained across requests so identical system/instruction headers
+/// are never re-prefilled.
+#[derive(Debug)]
+struct PromptPrefixCache {
+    tokens: Vec<i32>,
+    caches: Vec<ChunkedKvCache>,
+}
+
+const MIN_REUSABLE_PREFIX_TOKENS: usize = 24;
+const MAX_CACHED_PREFIX_TOKENS: usize = 512;
+
 /// Pure-Rust Apple Silicon Metal Qwen3 Instruct model for local streaming text rewriting.
 #[derive(Debug)]
 pub struct Qwen3RewriteModel {
@@ -663,6 +716,8 @@ pub struct Qwen3RewriteModel {
     layers: Vec<Qwen3Layer>,
     final_norm: Array,
     lm_head: Linear,
+    supports_self_repair_gate: bool,
+    prefix_cache: RefCell<Option<PromptPrefixCache>>,
 }
 
 impl Qwen3RewriteModel {
@@ -697,6 +752,9 @@ impl Qwen3RewriteModel {
         let tokenizer = RewriteTokenizer::load_dir(model_dir, &config)?;
         let mut raw = load_safetensors_dir(model_dir)?;
         let mut lora_raw = load_optional_rewrite_lora(model_dir)?;
+        let supports_self_repair_gate = lora_raw
+            .as_ref()
+            .is_some_and(|b| b.supports_self_repair_gate);
 
         let qcfg = config.effective_quant().map(|qc| QuantConfig {
             group_size: qc.group_size,
@@ -735,6 +793,8 @@ impl Qwen3RewriteModel {
             layers,
             final_norm,
             lm_head,
+            supports_self_repair_gate,
+            prefix_cache: RefCell::new(None),
         })
     }
 
@@ -742,6 +802,338 @@ impl Qwen3RewriteModel {
     #[must_use]
     pub const fn config(&self) -> &Qwen3Config {
         &self.config
+    }
+
+    /// Returns `true` when the loaded `rewrite_lora` supports the DES-372 1-token `KEEP` / `EDIT:`
+    /// spoken self-repair gate.
+    #[must_use]
+    pub const fn supports_self_repair_gate(&self) -> bool {
+        self.supports_self_repair_gate
+    }
+
+    /// Runs the DES-372 1-token prefill-gated voice self-repair pass on `draft` (and optional
+    /// `prev_commit` for unified cross-sentence correction).
+    ///
+    /// - Emits `KEEP` on token 0 for normal dictation and halts decoding immediately
+    ///   ([`VoiceRepairDecision::Keep`]), preserving `BidirEditTagger v3`'s exact verified output.
+    /// - Emits `EDIT:<repaired>` seamlessly from the same prefilled KV cache for intra-utterance
+    ///   self-corrections ([`VoiceRepairDecision::Edit`]).
+    /// - Emits `REPLACE:<repaired_prev>` when `prev_commit` is provided and `draft` corrects it
+    ///   ([`VoiceRepairDecision::ReplacePrev`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RewriteError`] if MLX Metal generation fails.
+    #[allow(clippy::too_many_lines)]
+    pub fn run_voice_self_repair_gate(
+        &self,
+        draft: &str,
+        prev_commit: Option<&str>,
+        _rag_hits: &[String],
+    ) -> Result<(VoiceRepairDecision, u64, u64), RewriteError> {
+        // Keep the system prompt byte-identical to `VOICE_SELF_REPAIR_INSTRUCTION` so:
+        // 1. `Rewrite-LoRA` stays strictly in-distribution (flight-recorder #760 proved appending
+        //    untrained `Preferred domain spellings:` lines corrupted English time repair), and
+        // 2. The system-prompt KV prefix cache stays 100% warm across consecutive utterances.
+        // Entity spelling grounding runs deterministically in `PhoneticMemoryIndex` / `PackDictRag`.
+        let instruction = crate::prompt::VOICE_SELF_REPAIR_INSTRUCTION;
+        let payload = crate::prompt::format_voice_self_repair_input(draft, prev_commit);
+        let prompt = build_qwen3_chatml_prompt(&payload, instruction, &[]);
+        let prompt_ids = self.tokenizer.encode_chatml(&prompt);
+        if prompt_ids.is_empty() {
+            return Ok((VoiceRepairDecision::Keep, 0, 0));
+        }
+
+        let keep_ids = self.tokenizer.encode_chatml("KEEP");
+        let edit_ids = self.tokenizer.encode_chatml("EDIT");
+        let replace_ids = self.tokenizer.encode_chatml("REPLACE");
+        let cancel_ids = self.tokenizer.encode_chatml("CANCEL");
+        let distinct_first_toks = !keep_ids.is_empty()
+            && !edit_ids.is_empty()
+            && !replace_ids.is_empty()
+            && !cancel_ids.is_empty()
+            && keep_ids[0] != edit_ids[0]
+            && keep_ids[0] != replace_ids[0]
+            && keep_ids[0] != cancel_ids[0]
+            && edit_ids[0] != replace_ids[0]
+            && edit_ids[0] != cancel_ids[0]
+            && replace_ids[0] != cancel_ids[0];
+        if !distinct_first_toks {
+            return self.run_voice_self_repair_gate_stream_fallback(draft, prev_commit, &prompt);
+        }
+        let tok_keep = keep_ids[0];
+        let tok_edit = edit_ids[0];
+        let tok_replace = replace_ids[0];
+        let tok_cancel = cancel_ids[0];
+
+        // Constrained 4-class token-0 argmax over `{KEEP, EDIT, REPLACE, CANCEL}` (0.0 = exact
+        // unbiased Bayes argmax; eliminates stray Q4 whitespace/punctuation token-0 flips).
+        let edit_margin_bias: f32 = std::env::var("CHIME_REPAIR_GATE_LOGIT_BIAS")
+            .ok()
+            .and_then(|s| s.parse::<f32>().ok())
+            .unwrap_or(0.0);
+
+        let start = Instant::now();
+        let (lcp, mut caches) = self.checkout_prefix_cache(&prompt_ids);
+        let first_logits = self.forward_tokens(&prompt_ids[lcp..], &mut caches)?;
+        let first_f32 = first_logits.as_dtype(MlxDtype::Float32).map_err(mlx_err)?;
+        eval([&first_f32]).map_err(mlx_err)?;
+        let ttft_ms = elapsed_ms_u64(start);
+        let slice = first_f32.as_slice::<f32>();
+        let lg_keep = usize::try_from(tok_keep)
+            .ok()
+            .and_then(|i| slice.get(i).copied())
+            .unwrap_or(f32::NEG_INFINITY);
+        let lg_edit = usize::try_from(tok_edit)
+            .ok()
+            .and_then(|i| slice.get(i).copied())
+            .unwrap_or(f32::NEG_INFINITY);
+        let lg_replace = usize::try_from(tok_replace)
+            .ok()
+            .and_then(|i| slice.get(i).copied())
+            .unwrap_or(f32::NEG_INFINITY);
+        let lg_cancel = usize::try_from(tok_cancel)
+            .ok()
+            .and_then(|i| slice.get(i).copied())
+            .unwrap_or(f32::NEG_INFINITY);
+
+        let has_prev = prev_commit.is_some_and(|p| !p.trim().is_empty());
+        let best_non_cancel = if has_prev {
+            lg_keep.max(lg_edit).max(lg_replace)
+        } else {
+            lg_keep.max(lg_edit)
+        };
+        if lg_cancel > best_non_cancel {
+            self.save_prefix_cache(&prompt_ids, caches);
+            let total_ms = elapsed_ms_u64(start);
+            return Ok((VoiceRepairDecision::Cancel, ttft_ms, total_ms));
+        }
+        let chosen_prefix = if has_prev && lg_replace >= lg_keep && lg_replace >= lg_edit {
+            Some((tok_replace, true))
+        } else if lg_edit - lg_keep >= edit_margin_bias {
+            Some((tok_edit, false))
+        } else {
+            None
+        };
+
+        let Some((first_tok, is_replace)) = chosen_prefix else {
+            self.save_prefix_cache(&prompt_ids, caches);
+            let total_ms = elapsed_ms_u64(start);
+            return Ok((VoiceRepairDecision::Keep, ttft_ms, total_ms));
+        };
+
+        // Continue decoding seamlessly from the exact same prefilled KV cache starting at
+        // `first_tok`.
+        let max_tokens = 220usize;
+        let sampling = SamplingConfig::greedy();
+        let mut rng_state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut generated: Vec<u32> = Vec::with_capacity(64);
+        if let Ok(tok_u32) = u32::try_from(first_tok) {
+            generated.push(tok_u32);
+        }
+        let mut logits = match self.forward_tokens(&[first_tok], &mut caches) {
+            Ok(l) => l,
+            Err(e) => {
+                self.save_prefix_cache(&prompt_ids, caches);
+                return Err(e);
+            }
+        };
+        for step in 1..max_tokens {
+            let next_tok = match sample_next_token(&logits, &sampling, &mut rng_state) {
+                Ok(t) => t,
+                Err(e) => {
+                    self.save_prefix_cache(&prompt_ids, caches);
+                    return Err(e);
+                }
+            };
+            if self.tokenizer.is_eos(next_tok) {
+                break;
+            }
+            generated.push(next_tok);
+            if has_repetition_loop(&generated) {
+                let trimmed_len = generated.len().saturating_sub(8);
+                generated.truncate(trimmed_len);
+                break;
+            }
+            if step + 1 < max_tokens {
+                let next_i32 = i32::try_from(next_tok).unwrap_or(0);
+                logits = match self.forward_tokens(&[next_i32], &mut caches) {
+                    Ok(l) => l,
+                    Err(e) => {
+                        self.save_prefix_cache(&prompt_ids, caches);
+                        return Err(e);
+                    }
+                };
+            }
+        }
+        self.save_prefix_cache(&prompt_ids, caches);
+        let total_ms = elapsed_ms_u64(start);
+        let raw_text = self.tokenizer.decode_tokens(&generated);
+        let raw_trimmed = raw_text.trim();
+        if is_replace
+            && let Some(prev) = prev_commit.map(str::trim).filter(|p| !p.is_empty())
+            && let Some(rest) = raw_trimmed.strip_prefix("REPLACE:")
+        {
+            if let Some(valid) = validate_repaired_span(prev, rest)
+                && valid != prev
+            {
+                return Ok((VoiceRepairDecision::ReplacePrev(valid), ttft_ms, total_ms));
+            }
+            return Ok((VoiceRepairDecision::Keep, ttft_ms, total_ms));
+        }
+        if let Some(rest) = raw_trimmed.strip_prefix("EDIT:")
+            && let Some(valid) = validate_repaired_span(draft, rest)
+            && valid != draft.trim()
+        {
+            return Ok((VoiceRepairDecision::Edit(valid), ttft_ms, total_ms));
+        }
+        Ok((VoiceRepairDecision::Keep, ttft_ms, total_ms))
+    }
+
+    /// Runs the 1-token Selection Intent Gate (`COMMAND` vs `INSERT`) using the shared
+    /// system-prompt KV prefix cache (`~25-35 ms` on Apple Silicon Metal 4-bit).
+    ///
+    /// # Errors
+    /// Returns [`RewriteError`] if MLX Metal forward execution fails.
+    pub fn run_selection_intent_gate(
+        &self,
+        selected_text: &str,
+        spoken_utterance: &str,
+    ) -> Result<(crate::intent::SelectionIntent, u64), RewriteError> {
+        let trimmed_utt = spoken_utterance.trim();
+        if selected_text.trim().is_empty() || trimmed_utt.is_empty() {
+            return Ok((crate::intent::SelectionIntent::DirectReplace, 0));
+        }
+        let payload = crate::prompt::format_selection_intent_input(selected_text, trimmed_utt);
+        let prompt =
+            build_qwen3_chatml_prompt(&payload, crate::prompt::SELECTION_INTENT_INSTRUCTION, &[]);
+        let prompt_ids = self.tokenizer.encode_chatml(&prompt);
+        if prompt_ids.is_empty() {
+            return Ok((crate::intent::SelectionIntent::DirectReplace, 0));
+        }
+
+        let cmd_ids = self.tokenizer.encode_chatml("COMMAND");
+        let ins_ids = self.tokenizer.encode_chatml("INSERT");
+        if cmd_ids.is_empty() || ins_ids.is_empty() || cmd_ids[0] == ins_ids[0] {
+            return Ok((
+                crate::intent::classify_selection_intent(selected_text, trimmed_utt, false),
+                0,
+            ));
+        }
+        let tok_cmd = cmd_ids[0];
+        let tok_ins = ins_ids[0];
+
+        let start = Instant::now();
+        let (lcp, mut caches) = self.checkout_prefix_cache(&prompt_ids);
+        let first_logits = self.forward_tokens(&prompt_ids[lcp..], &mut caches)?;
+        let first_f32 = first_logits.as_dtype(MlxDtype::Float32).map_err(mlx_err)?;
+        eval([&first_f32]).map_err(mlx_err)?;
+        self.save_prefix_cache(&prompt_ids, caches);
+        let latency_ms = elapsed_ms_u64(start);
+
+        let slice = first_f32.as_slice::<f32>();
+        let lg_cmd = usize::try_from(tok_cmd)
+            .ok()
+            .and_then(|i| slice.get(i).copied())
+            .unwrap_or(f32::NEG_INFINITY);
+        let lg_ins = usize::try_from(tok_ins)
+            .ok()
+            .and_then(|i| slice.get(i).copied())
+            .unwrap_or(f32::NEG_INFINITY);
+
+        let decision = if lg_cmd > lg_ins {
+            crate::intent::SelectionIntent::Rewrite {
+                normalized_instruction: trimmed_utt.to_string(),
+            }
+        } else {
+            crate::intent::SelectionIntent::DirectReplace
+        };
+        Ok((decision, latency_ms))
+    }
+
+    fn run_voice_self_repair_gate_stream_fallback(
+        &self,
+        draft: &str,
+        prev_commit: Option<&str>,
+        prompt: &str,
+    ) -> Result<(VoiceRepairDecision, u64, u64), RewriteError> {
+        let mut sampling = SamplingConfig::greedy();
+        sampling.max_tokens = Some(220);
+        let mut acc = String::with_capacity(64);
+        let t0 = Instant::now();
+        let res = match self.generate_prompt_stream(prompt, draft, &sampling, |delta| {
+            acc.push_str(delta);
+            !acc.trim_start().starts_with("KEEP")
+        }) {
+            Ok(r) => r,
+            Err(RewriteError::Cancelled) if acc.trim_start().starts_with("KEEP") => {
+                let elapsed_ms = u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX);
+                return Ok((VoiceRepairDecision::Keep, elapsed_ms, elapsed_ms));
+            }
+            Err(e) => return Err(e),
+        };
+        let raw_trimmed = res.raw_text.trim();
+        if let Some(prev) = prev_commit.map(str::trim).filter(|p| !p.is_empty())
+            && let Some(rest) = raw_trimmed.strip_prefix("REPLACE:")
+            && let Some(valid) = validate_repaired_span(prev, rest)
+            && valid != prev
+        {
+            return Ok((
+                VoiceRepairDecision::ReplacePrev(valid),
+                res.ttft_ms,
+                res.total_ms,
+            ));
+        }
+        if let Some(rest) = raw_trimmed.strip_prefix("EDIT:")
+            && let Some(valid) = validate_repaired_span(draft, rest)
+            && valid != draft.trim()
+        {
+            return Ok((VoiceRepairDecision::Edit(valid), res.ttft_ms, res.total_ms));
+        }
+        Ok((VoiceRepairDecision::Keep, res.ttft_ms, res.total_ms))
+    }
+
+    fn checkout_prefix_cache(&self, prompt_ids: &[i32]) -> (usize, Vec<ChunkedKvCache>) {
+        let prev_cached = self.prefix_cache.borrow_mut().take();
+        match prev_cached {
+            Some(mut prev) if prev.caches.len() == self.config.num_hidden_layers => {
+                let common = prev
+                    .tokens
+                    .iter()
+                    .zip(prompt_ids.iter())
+                    .take_while(|(a, b)| a == b)
+                    .count()
+                    .min(prompt_ids.len().saturating_sub(1));
+                if common >= MIN_REUSABLE_PREFIX_TOKENS
+                    && let Ok(common_i32) = i32::try_from(common)
+                {
+                    for c in &mut prev.caches {
+                        c.truncate(common_i32);
+                    }
+                    return (common, prev.caches);
+                }
+            }
+            _ => {}
+        }
+        (
+            0,
+            (0..self.config.num_hidden_layers)
+                .map(|_| ChunkedKvCache::new())
+                .collect(),
+        )
+    }
+
+    fn save_prefix_cache(&self, prompt_ids: &[i32], mut caches: Vec<ChunkedKvCache>) {
+        let prompt_keep_len = prompt_ids.len().min(MAX_CACHED_PREFIX_TOKENS);
+        if let Ok(keep_i32) = i32::try_from(prompt_keep_len) {
+            for c in &mut caches {
+                c.truncate(keep_i32);
+            }
+            *self.prefix_cache.borrow_mut() = Some(PromptPrefixCache {
+                tokens: prompt_ids[..prompt_keep_len].to_vec(),
+                caches,
+            });
+        }
     }
 
     /// Returns a reference to the loaded tokenizer.
@@ -781,6 +1173,7 @@ impl Qwen3RewriteModel {
     ///
     /// Returns [`RewriteError::Cancelled`] if `on_delta` returns `false`, or [`RewriteError::Mlx`]
     /// if Metal inference fails.
+    #[allow(clippy::too_many_lines)]
     pub fn generate_prompt_stream<F>(
         &self,
         prompt: &str,
@@ -801,12 +1194,58 @@ impl Qwen3RewriteModel {
             .max_tokens
             .unwrap_or_else(|| compute_max_tokens(prompt_ids.len()));
 
-        let mut caches: Vec<ChunkedKvCache> = (0..self.config.num_hidden_layers)
-            .map(|_| ChunkedKvCache::new())
-            .collect();
+        // Reuse the longest matching prompt KV prefix (e.g. `~115` tokens of system prompt +
+        // `VOICE_SELF_REPAIR_INSTRUCTION`) so only the ~20-token utterance suffix is prefilled.
+        let prev_cached = self.prefix_cache.borrow_mut().take();
+        let (lcp, mut caches) = match prev_cached {
+            Some(mut prev) if prev.caches.len() == self.config.num_hidden_layers => {
+                let common = prev
+                    .tokens
+                    .iter()
+                    .zip(prompt_ids.iter())
+                    .take_while(|(a, b)| a == b)
+                    .count()
+                    .min(prompt_ids.len().saturating_sub(1));
+                if common >= MIN_REUSABLE_PREFIX_TOKENS
+                    && let Ok(common_i32) = i32::try_from(common)
+                {
+                    for c in &mut prev.caches {
+                        c.truncate(common_i32);
+                    }
+                    (common, prev.caches)
+                } else {
+                    (
+                        0,
+                        (0..self.config.num_hidden_layers)
+                            .map(|_| ChunkedKvCache::new())
+                            .collect(),
+                    )
+                }
+            }
+            _ => (
+                0,
+                (0..self.config.num_hidden_layers)
+                    .map(|_| ChunkedKvCache::new())
+                    .collect(),
+            ),
+        };
 
-        // Prefill the full prompt in one causal Metal forward pass.
-        let mut logits = self.forward_tokens(&prompt_ids, &mut caches)?;
+        // Prefill only the non-cached suffix in one causal Metal forward pass.
+        let mut logits = self.forward_tokens(&prompt_ids[lcp..], &mut caches)?;
+        let prompt_keep_len = prompt_ids.len().min(MAX_CACHED_PREFIX_TOKENS);
+        let save_prefix = |caches: Vec<ChunkedKvCache>| {
+            if let Ok(keep_i32) = i32::try_from(prompt_keep_len) {
+                let mut caches = caches;
+                for c in &mut caches {
+                    c.truncate(keep_i32);
+                }
+                *self.prefix_cache.borrow_mut() = Some(PromptPrefixCache {
+                    tokens: prompt_ids[..prompt_keep_len].to_vec(),
+                    caches,
+                });
+            }
+        };
+
         let mut rng_state = if sampling.seed == 0 {
             0x9e37_79b9_7f4a_7c15
         } else {
@@ -820,7 +1259,13 @@ impl Qwen3RewriteModel {
         let mut stopped_by_repetition_guard = false;
 
         for step in 0..max_tokens {
-            let next_tok = sample_next_token(&logits, sampling, &mut rng_state)?;
+            let next_tok = match sample_next_token(&logits, sampling, &mut rng_state) {
+                Ok(t) => t,
+                Err(e) => {
+                    save_prefix(caches);
+                    return Err(e);
+                }
+            };
             if self.tokenizer.is_eos(next_tok) {
                 break;
             }
@@ -847,19 +1292,29 @@ impl Qwen3RewriteModel {
                 {
                     emitted_valid_utf8_len = valid_len;
                     if !on_delta(chunk) {
+                        save_prefix(caches);
                         return Err(RewriteError::Cancelled);
                     }
                 }
             } else if !on_delta("") {
                 // Allow caller cancellation check even on partial multi-byte UTF-8 tokens.
+                save_prefix(caches);
                 return Err(RewriteError::Cancelled);
             }
 
             if step + 1 < max_tokens {
                 let next_i32 = i32::try_from(next_tok).unwrap_or(0);
-                logits = self.forward_tokens(&[next_i32], &mut caches)?;
+                logits = match self.forward_tokens(&[next_i32], &mut caches) {
+                    Ok(l) => l,
+                    Err(e) => {
+                        save_prefix(caches);
+                        return Err(e);
+                    }
+                };
             }
         }
+
+        save_prefix(caches);
 
         let raw_text = self.tokenizer.decode_tokens(&generated);
         let final_text = strip_conversational_wrapper(original_text, &raw_text);

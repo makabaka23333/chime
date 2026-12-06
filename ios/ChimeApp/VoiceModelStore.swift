@@ -70,7 +70,7 @@ final class VoiceModelStore: NSObject {
         if let packDir = ChimeAppGroup.activeVoicePackDirectory(),
            Self.isPackComplete(at: packDir)
         {
-            let version = Self.readInstalledVersion(at: packDir) ?? (manifest?.voiceModelVersion ?? "0.27.0")
+            let version = Self.readInstalledVersion(at: packDir) ?? (manifest?.voiceModelVersion ?? "0.28.0")
             state = .installed(version: version, diskBytes: diskBytes)
         } else {
             state = .notInstalled

@@ -151,7 +151,7 @@
       <div class="container">
         <div class="section-header">
           <p class="eyebrow" data-i18n="bench.eyebrow">零泄露官方评测基准（键盘 22,328 条 + 离线语音全消融矩阵）</p>
-          <h2 data-i18n="bench.title">端到端准确率演进（v0.10.0 → v0.27.0 · 键盘拼音 + 双档离线语音）</h2>
+          <h2 data-i18n="bench.title">端到端准确率演进（v0.10.0 → v0.28.0 · 键盘拼音、iOS ANE + 双档离线语音）</h2>
           <p data-i18n="bench.desc">
             键盘侧覆盖 5 套官方测试集（含 <code>test_holdout</code> 1,010 条与 <code>test_holdout_10k</code> 10,000 条严格盲测）；语音侧覆盖 <code>FLEURS</code>、<code>ASCEND</code> 真实人声中英混说、<code>Bilingual-Tech-30</code>（75 实体）、<code>Deliver-75</code> 与 <code>W12-Grad24</code> 毕业套件。
           </p>
@@ -504,8 +504,25 @@ chime pack install /tmp/chime_private/personal-style.imepack</code></pre>
           <article class="release-card release-card-latest">
             <div class="release-head">
               <div class="release-meta">
-                <span class="release-tag">v0.27.0</span>
+                <span class="release-tag">v0.28.0</span>
                 <span class="release-badge-latest">最新</span>
+                <span class="release-date">2026-12-03</span>
+              </div>
+              <a class="release-link" href="https://github.com/tyrchen/chime/releases/tag/v0.28.0" target="_blank" rel="noopener">GitHub ↗</a>
+            </div>
+            <h3>macOS 离线选区语音改写、Pro 语音音频编码器 LoRA 自动同步、iCloud 私有词库同步与 iOS 8L ANE 主力化</h3>
+            <ul class="release-list">
+              <li><strong>macOS 离线选区语音改写（Offline Selection Voice Rewrite）</strong>：在任意应用中选中文本并说出改写指令（润色、精简、翻译、改正式/口语），全本地 MLX <code>Qwen3-1.7B</code> + 自动同步的 <strong>Wave 6 Rank-16 专有改写 LoRA（<code>15.3 MB</code>）</strong> 毫秒级流式预览并一键替换（热 TTFT <code>79 ms</code>，零云端上传）。</li>
+              <li><strong>Pro 1.7B 语音音频编码器 LoRA 自动同步（Wave 9 · <code>2.77 MB</code>）</strong>：仅切出 <code>audio_tower</code> 高层 Rank-24 LoRA，在 100% 锁死标点黄金分布的同时修复声学易混词（如「低信原理 → 第一性原理」），全部 15 条冻结语音黄金回归满分通过，零人工干预自动热同步。</li>
+              <li><strong>Mac ↔ iPhone iCloud 私有词库自动同步</strong>：本地个人高频词与上下文习惯通过用户自有 iCloud Drive 私有容器增量合并，支持一键导入/导出 <code>.chimesync</code>。</li>
+              <li><strong>iOS 端 8 层 CoreML ANE 冠军模型（<code>8.66 MiB / 1.28 ms</code>）与零切换智能标点</strong>：叠加句中 ANE Beam 剪枝与 <code>{的,地,得}</code> 微调，<code>Holdout-1010</code> 达 <strong><code>63.56%</code></strong>、<code>Holdout-2K</code> 首破 60% 达 <strong><code>60.35%</code></strong>、<code>Stress-1000</code> 达 <strong><code>80.72%</code></strong>；新增句尾零切换标点条、5 向标点划键与手机端空格右滑 Tab 续写。</li>
+            </ul>
+          </article>
+
+          <article class="release-card">
+            <div class="release-head">
+              <div class="release-meta">
+                <span class="release-tag">v0.27.0</span>
                 <span class="release-date">2026-12-02</span>
               </div>
               <a class="release-link" href="https://github.com/tyrchen/chime/releases/tag/v0.27.0" target="_blank" rel="noopener">GitHub ↗</a>

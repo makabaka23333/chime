@@ -6,7 +6,12 @@
 //! - Automatic **60-second idle exit** returns 100% of Metal unified memory back to macOS.
 
 use std::{
+    fs,
     io::{self, BufRead, Write},
+    os::unix::{
+        fs::PermissionsExt,
+        net::{UnixListener, UnixStream},
+    },
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -21,7 +26,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     RewriteError,
-    model::{Qwen3RewriteModel, SamplingConfig},
+    model::{Qwen3RewriteModel, SamplingConfig, VoiceRepairDecision},
     prompt::FollowUpTurn,
 };
 
@@ -104,8 +109,151 @@ pub enum OutboundRewriteEvent {
     },
 }
 
+/// Single-line NDJSON RPC request sent by `Chime --voice-worker` to a warm resident
+/// `Chime --rewrite-worker` over a per-user `0600` Unix domain socket so BOTH workers share ONE
+/// resident `Qwen3-1.7B` model + Prompt KV Prefix Cache (saving `~950 MB` unified memory).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VoiceRepairRpcRequest {
+    /// Raw Pass-1 draft utterance (or spoken utterance for selection-intent classification).
+    pub draft: String,
+    /// Optional immediately preceding committed utterance for cross-sentence correction.
+    #[serde(default)]
+    pub prev_commit: Option<String>,
+    /// Optional highlighted selection text. When present and non-empty, runs the 1-token
+    /// Selection Intent Gate (`COMMAND` vs `INSERT`) instead of voice self-repair.
+    #[serde(default)]
+    pub selected_text: Option<String>,
+    /// Retrieved domain/RAG spellings.
+    #[serde(default)]
+    pub rag_hits: Vec<String>,
+}
+
+/// Single-line NDJSON RPC reply returned by `Chime --rewrite-worker` for [`VoiceRepairRpcRequest`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VoiceRepairRpcResponse {
+    /// `true` when the resident model carries a `supports_self_repair_gate` `LoRA`.
+    pub supported: bool,
+    /// Repaired utterance text when `EDIT:` or `REPLACE:` fired; `None` on `KEEP`.
+    pub repaired: Option<String>,
+    /// `true` when `repaired` replaces `prev_commit` (`REPLACE:`), `false` for `EDIT:`.
+    pub replace_prev: bool,
+    /// `true` when the speaker asked to abort/discard the entire utterance (`CANCEL`).
+    #[serde(default)]
+    pub cancel: bool,
+    /// Populated when `selected_text` was sent: `Some(true)` for `COMMAND` (rewrite),
+    /// `Some(false)` for `INSERT` (direct replace).
+    #[serde(default)]
+    pub is_command: Option<bool>,
+    /// Time to first token in milliseconds.
+    pub ttft_ms: u64,
+    /// End-to-end gate latency in milliseconds.
+    pub total_ms: u64,
+}
+
+/// Returns the per-user Unix domain socket path for sharing a resident `Chime --rewrite-worker`.
+#[must_use]
+pub fn default_repair_socket_path() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    Some(
+        PathBuf::from(home)
+            .join("Library/Application Support/Chime")
+            .join("rewrite-worker.sock"),
+    )
+}
+
+/// Attempts a fast (`< 0.1 ms` IPC) voice self-repair gate RPC against an already-running
+/// `Chime --rewrite-worker` socket. Returns `None` immediately if no rewrite worker is resident.
+#[must_use]
+pub fn try_remote_voice_repair_gate(
+    draft: &str,
+    prev_commit: Option<&str>,
+    rag_hits: &[String],
+) -> Option<VoiceRepairRpcResponse> {
+    let sock_path = default_repair_socket_path()?;
+    try_remote_voice_repair_gate_at(&sock_path, draft, prev_commit, rag_hits)
+}
+
+/// Attempts a fast (`< 25 ms` total) 1-token Selection Intent Gate (`COMMAND` vs `INSERT`) RPC
+/// against an already-running `Chime --rewrite-worker` socket. Returns `None` if no rewrite worker
+/// is resident or the loaded `LoRA` does not support the gate.
+#[must_use]
+pub fn try_remote_selection_intent_gate(
+    selected_text: &str,
+    spoken_utterance: &str,
+) -> Option<bool> {
+    let sock_path = default_repair_socket_path()?;
+    let resp = try_remote_selection_intent_gate_at(&sock_path, selected_text, spoken_utterance)?;
+    if resp.supported {
+        resp.is_command
+    } else {
+        None
+    }
+}
+
+fn try_remote_selection_intent_gate_at(
+    sock_path: &Path,
+    selected_text: &str,
+    spoken_utterance: &str,
+) -> Option<VoiceRepairRpcResponse> {
+    let req = VoiceRepairRpcRequest {
+        draft: spoken_utterance.to_string(),
+        prev_commit: None,
+        selected_text: Some(selected_text.to_string()),
+        rag_hits: Vec::new(),
+    };
+    send_rpc_request(sock_path, &req)
+}
+
+fn try_remote_voice_repair_gate_at(
+    sock_path: &Path,
+    draft: &str,
+    prev_commit: Option<&str>,
+    rag_hits: &[String],
+) -> Option<VoiceRepairRpcResponse> {
+    let req = VoiceRepairRpcRequest {
+        draft: draft.to_string(),
+        prev_commit: prev_commit.map(str::to_string),
+        selected_text: None,
+        rag_hits: rag_hits.to_vec(),
+    };
+    send_rpc_request(sock_path, &req)
+}
+
+fn send_rpc_request(
+    sock_path: &Path,
+    req: &VoiceRepairRpcRequest,
+) -> Option<VoiceRepairRpcResponse> {
+    let mut stream = UnixStream::connect(sock_path).ok()?;
+    let timeout = Duration::from_millis(2500);
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+    let mut line = serde_json::to_string(req).ok()?;
+    line.push('\n');
+    stream.write_all(line.as_bytes()).ok()?;
+    stream.flush().ok()?;
+    let mut reader = io::BufReader::new(stream);
+    let mut resp_line = String::new();
+    let n = reader.read_line(&mut resp_line).ok()?;
+    if n == 0 {
+        return None;
+    }
+    serde_json::from_str::<VoiceRepairRpcResponse>(resp_line.trim()).ok()
+}
+
+struct SocketCleanupGuard(PathBuf);
+
+impl Drop for SocketCleanupGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
 enum WorkerInput {
     Command(InboundRewriteCommand),
+    SocketRepairGate {
+        req: VoiceRepairRpcRequest,
+        reply_tx: mpsc::SyncSender<VoiceRepairRpcResponse>,
+    },
     ParseError(String),
     Eof,
 }
@@ -113,16 +261,18 @@ enum WorkerInput {
 /// Entry point for the isolated `Chime --rewrite-worker` subprocess.
 ///
 /// Reads NDJSON [`InboundRewriteCommand`] lines from `stdin`, streams [`OutboundRewriteEvent`]
-/// lines to `stdout`, and automatically exits with code `0` after [`DEFAULT_IDLE_EXIT_SECS`] (60s)
-/// of inactivity so macOS reclaims 100% of Metal unified memory.
+/// lines to `stdout`, serves shared voice self-repair RPCs over [`default_repair_socket_path`],
+/// and automatically exits with code `0` after [`DEFAULT_IDLE_EXIT_SECS`] (60s) of inactivity so
+/// macOS reclaims 100% of Metal unified memory.
 #[must_use]
 pub fn run_worker_main() -> i32 {
     let stdin = io::stdin();
     let stdout = io::stdout();
-    run_worker_loop(
+    run_worker_loop_with_socket(
         stdin,
         stdout.lock(),
         Duration::from_secs(DEFAULT_IDLE_EXIT_SECS),
+        default_repair_socket_path(),
     )
 }
 
@@ -132,11 +282,15 @@ struct WorkerSignals {
     shutdown_flag: Arc<AtomicBool>,
 }
 
-fn spawn_stdin_reader<R>(reader: R, signals: &WorkerSignals) -> mpsc::Receiver<WorkerInput>
+fn spawn_stdin_reader<R>(
+    reader: R,
+    signals: &WorkerSignals,
+) -> (mpsc::Sender<WorkerInput>, mpsc::Receiver<WorkerInput>)
 where
     R: io::Read + Send + 'static,
 {
     let (tx, rx) = mpsc::channel::<WorkerInput>();
+    let tx_stdin = tx.clone();
     let cancel_gen = Arc::clone(&signals.cancel_gen);
     let cancelled_req = Arc::clone(&signals.cancelled_req_id);
     let shutdown = Arc::clone(&signals.shutdown_flag);
@@ -155,26 +309,26 @@ where
                 Ok(InboundRewriteCommand::Cancel { request_id }) => {
                     cancelled_req.store(request_id, Ordering::Release);
                     cancel_gen.fetch_add(1, Ordering::AcqRel);
-                    let _ = tx.send(WorkerInput::Command(InboundRewriteCommand::Cancel {
+                    let _ = tx_stdin.send(WorkerInput::Command(InboundRewriteCommand::Cancel {
                         request_id,
                     }));
                 }
                 Ok(InboundRewriteCommand::Shutdown) => {
                     shutdown.store(true, Ordering::Release);
                     cancel_gen.fetch_add(1, Ordering::AcqRel);
-                    let _ = tx.send(WorkerInput::Command(InboundRewriteCommand::Shutdown));
+                    let _ = tx_stdin.send(WorkerInput::Command(InboundRewriteCommand::Shutdown));
                     return;
                 }
                 Ok(cmd) => {
                     if matches!(cmd, InboundRewriteCommand::Rewrite { .. }) {
                         cancel_gen.fetch_add(1, Ordering::AcqRel);
                     }
-                    if tx.send(WorkerInput::Command(cmd)).is_err() {
+                    if tx_stdin.send(WorkerInput::Command(cmd)).is_err() {
                         return;
                     }
                 }
                 Err(e) => {
-                    let _ = tx.send(WorkerInput::ParseError(format!(
+                    let _ = tx_stdin.send(WorkerInput::ParseError(format!(
                         "invalid NDJSON command: {e}"
                     )));
                 }
@@ -182,9 +336,158 @@ where
         }
         shutdown.store(true, Ordering::Release);
         cancel_gen.fetch_add(1, Ordering::AcqRel);
-        let _ = tx.send(WorkerInput::Eof);
+        let _ = tx_stdin.send(WorkerInput::Eof);
     });
-    rx
+    (tx, rx)
+}
+
+fn spawn_repair_socket_listener(
+    sock_path: PathBuf,
+    tx: mpsc::Sender<WorkerInput>,
+    shutdown: Arc<AtomicBool>,
+) -> Option<SocketCleanupGuard> {
+    if let Some(parent) = sock_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let _ = fs::remove_file(&sock_path);
+    let listener = UnixListener::bind(&sock_path).ok()?;
+    let _ = fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600));
+    let _ = listener.set_nonblocking(true);
+    let guard = SocketCleanupGuard(sock_path);
+    thread::spawn(move || {
+        while !shutdown.load(Ordering::Acquire) {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                    let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+                    let mut reader = io::BufReader::new(stream);
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).is_ok_and(|n| n > 0)
+                        && let Ok(req) = serde_json::from_str::<VoiceRepairRpcRequest>(line.trim())
+                    {
+                        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+                        if tx
+                            .send(WorkerInput::SocketRepairGate { req, reply_tx })
+                            .is_ok()
+                            && let Ok(resp) = reply_rx.recv_timeout(Duration::from_millis(2400))
+                            && let Ok(mut out) = serde_json::to_string(&resp)
+                        {
+                            out.push('\n');
+                            let mut sock = reader.into_inner();
+                            let _ = sock.write_all(out.as_bytes());
+                            let _ = sock.flush();
+                        }
+                    }
+                }
+                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(15));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    Some(guard)
+}
+
+fn handle_socket_repair_gate(
+    loaded_model: Option<&(PathBuf, Qwen3RewriteModel)>,
+    req: &VoiceRepairRpcRequest,
+) -> VoiceRepairRpcResponse {
+    let unsupported = VoiceRepairRpcResponse {
+        supported: false,
+        repaired: None,
+        replace_prev: false,
+        cancel: false,
+        is_command: None,
+        ttft_ms: 0,
+        total_ms: 0,
+    };
+    let Some((_, model)) = loaded_model else {
+        return unsupported;
+    };
+    if !model.supports_self_repair_gate() {
+        return unsupported;
+    }
+    if let Some(sel) = req
+        .selected_text
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return match model.run_selection_intent_gate(sel, &req.draft) {
+            Ok((crate::intent::SelectionIntent::Rewrite { .. }, latency_ms)) => {
+                VoiceRepairRpcResponse {
+                    supported: true,
+                    repaired: None,
+                    replace_prev: false,
+                    cancel: false,
+                    is_command: Some(true),
+                    ttft_ms: latency_ms,
+                    total_ms: latency_ms,
+                }
+            }
+            Ok((crate::intent::SelectionIntent::DirectReplace, latency_ms)) => {
+                VoiceRepairRpcResponse {
+                    supported: true,
+                    repaired: None,
+                    replace_prev: false,
+                    cancel: false,
+                    is_command: Some(false),
+                    ttft_ms: latency_ms,
+                    total_ms: latency_ms,
+                }
+            }
+            Err(_) => unsupported,
+        };
+    }
+    match model.run_voice_self_repair_gate(&req.draft, req.prev_commit.as_deref(), &req.rag_hits) {
+        Ok((VoiceRepairDecision::Edit(text), ttft_ms, total_ms)) => VoiceRepairRpcResponse {
+            supported: true,
+            repaired: Some(text),
+            replace_prev: false,
+            cancel: false,
+            is_command: None,
+            ttft_ms,
+            total_ms,
+        },
+        Ok((VoiceRepairDecision::ReplacePrev(text), ttft_ms, total_ms)) => VoiceRepairRpcResponse {
+            supported: true,
+            repaired: Some(text),
+            replace_prev: true,
+            cancel: false,
+            is_command: None,
+            ttft_ms,
+            total_ms,
+        },
+        Ok((VoiceRepairDecision::Cancel, ttft_ms, total_ms)) => VoiceRepairRpcResponse {
+            supported: true,
+            repaired: None,
+            replace_prev: false,
+            cancel: true,
+            is_command: None,
+            ttft_ms,
+            total_ms,
+        },
+        Ok((VoiceRepairDecision::Keep, ttft_ms, total_ms)) => VoiceRepairRpcResponse {
+            supported: true,
+            repaired: None,
+            replace_prev: false,
+            cancel: false,
+            is_command: None,
+            ttft_ms,
+            total_ms,
+        },
+        Err(_) => VoiceRepairRpcResponse {
+            supported: true,
+            repaired: None,
+            replace_prev: false,
+            cancel: false,
+            is_command: None,
+            ttft_ms: 0,
+            total_ms: 0,
+        },
+    }
 }
 
 fn handle_load_command<W: Write>(
@@ -294,7 +597,21 @@ fn handle_rewrite_command<W: Write>(
     emit_event(writer, &ev)
 }
 
-fn run_worker_loop<R, W>(reader: R, mut writer: W, idle_timeout: Duration) -> i32
+#[cfg(test)]
+fn run_worker_loop<R, W>(reader: R, writer: W, idle_timeout: Duration) -> i32
+where
+    R: io::Read + Send + 'static,
+    W: Write,
+{
+    run_worker_loop_with_socket(reader, writer, idle_timeout, None)
+}
+
+fn run_worker_loop_with_socket<R, W>(
+    reader: R,
+    mut writer: W,
+    idle_timeout: Duration,
+    socket_path: Option<PathBuf>,
+) -> i32
 where
     R: io::Read + Send + 'static,
     W: Write,
@@ -304,7 +621,10 @@ where
         cancelled_req_id: Arc::new(AtomicU64::new(0)),
         shutdown_flag: Arc::new(AtomicBool::new(false)),
     };
-    let rx = spawn_stdin_reader(reader, &signals);
+    let (tx, rx) = spawn_stdin_reader(reader, &signals);
+    let _sock_guard = socket_path.and_then(|p| {
+        spawn_repair_socket_listener(p, tx.clone(), Arc::clone(&signals.shutdown_flag))
+    });
     let mut loaded_model: Option<(PathBuf, Qwen3RewriteModel)> = None;
 
     loop {
@@ -318,6 +638,11 @@ where
 
         let step = match item {
             WorkerInput::Eof | WorkerInput::Command(InboundRewriteCommand::Shutdown) => break,
+            WorkerInput::SocketRepairGate { req, reply_tx } => {
+                let resp = handle_socket_repair_gate(loaded_model.as_ref(), &req);
+                let _ = reply_tx.send(resp);
+                Ok(())
+            }
             WorkerInput::ParseError(message) => emit_event(
                 &mut writer,
                 &OutboundRewriteEvent::Error {
@@ -444,5 +769,64 @@ mod tests {
         let code = run_worker_loop(NeverEndingReader, &mut output, Duration::from_millis(60));
         assert_eq!(code, 0);
         assert_eq!(output, [] as [u8; 0]);
+    }
+
+    #[test]
+    fn shared_unix_socket_serves_voice_repair_rpc_without_duplicating_model() {
+        struct WaitReader;
+        impl io::Read for WaitReader {
+            fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+                thread::sleep(Duration::from_millis(450));
+                Ok(0)
+            }
+        }
+
+        let Ok(dir) = tempfile::tempdir() else {
+            return;
+        };
+        let sock_path = dir.path().join("rewrite-worker.sock");
+        let sock_for_worker = sock_path.clone();
+
+        let handle = thread::spawn(move || {
+            let mut out = Vec::new();
+            run_worker_loop_with_socket(
+                WaitReader,
+                &mut out,
+                Duration::from_secs(2),
+                Some(sock_for_worker),
+            )
+        });
+
+        // Wait briefly for listener bind then perform one RPC call.
+        let mut got = None;
+        for _ in 0..25 {
+            if let Some(resp) =
+                try_remote_voice_repair_gate_at(&sock_path, "meet at 3, no 4", None, &[])
+            {
+                got = Some(resp);
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            got,
+            Some(VoiceRepairRpcResponse {
+                supported: false,
+                repaired: None,
+                replace_prev: false,
+                cancel: false,
+                is_command: None,
+                ttft_ms: 0,
+                total_ms: 0,
+            })
+        );
+        // Also exercise the selection-intent RPC request/response serialization round-trip.
+        let sel_resp = try_remote_selection_intent_gate_at(&sock_path, "hello", "translate to zh");
+        assert!(sel_resp.is_some());
+        assert_eq!(handle.join().ok(), Some(0));
+        assert!(
+            !sock_path.exists(),
+            "SocketCleanupGuard must unlink socket on worker exit"
+        );
     }
 }

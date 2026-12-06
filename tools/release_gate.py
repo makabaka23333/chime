@@ -41,6 +41,7 @@ def run_l1_cpu_gate(repo_root: Path, max_total_cpu_pct: float) -> int:
     title = f"[L1-CPU] Human-Cadence Typing CPU & Latency Gate (max total CPU <= {max_total_cpu_pct:.1f}%)"
     print(f"\n{'=' * 72}\n{title}\n{'=' * 72}", flush=True)
 
+    env = dict(**os.environ, MLX_RS_METAL_PATH="/tmp/chime-mlx-metallib")
     # Compile release test binary first so compilation CPU is NOT counted in runtime CPU!
     build = subprocess.run(
         [
@@ -55,6 +56,7 @@ def run_l1_cpu_gate(repo_root: Path, max_total_cpu_pct: float) -> int:
             "--message-format=json",
         ],
         cwd=repo_root,
+        env=env,
         capture_output=True,
         text=True,
     )
@@ -80,6 +82,7 @@ def run_l1_cpu_gate(repo_root: Path, max_total_cpu_pct: float) -> int:
     run = subprocess.run(
         [exe_path, "e2e_keyboard_cpu_and_latency_gate", "--ignored", "--nocapture"],
         cwd=repo_root,
+        env=env,
     )
     wall_s = max(time.monotonic() - t0, 0.001)
     ru_after = resource.getrusage(resource.RUSAGE_CHILDREN)

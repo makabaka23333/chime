@@ -43,6 +43,12 @@ public struct ChimeReleaseManifest: Codable, Sendable, Equatable {
     public let voice_edit_tagger_url: String?
     public let voice_edit_tagger_sha256: String?
     public let voice_edit_tagger_bytes: UInt64?
+    /// Optional lightweight (`~2.8 MB`) Audio-Encoder-Only Rank-24 LoRA overlay for the Pro 1.7B
+    /// voice pack (`adapters/acoustic_enc_r24.{safetensors,json}` — `Wave 9` Gate-5 winner).
+    public let voice_pro_lora_version: String?
+    public let voice_pro_lora_url: String?
+    public let voice_pro_lora_sha256: String?
+    public let voice_pro_lora_bytes: UInt64?
 
     public var effectivePacksVersion: String {
         if let v = packs_version, !v.isEmpty { return v }
@@ -830,6 +836,7 @@ public final class ChimeUpdateManager: ObservableObject {
         cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
         cfg.timeoutIntervalForRequest = 20
         cfg.timeoutIntervalForResource = 180
+        ChimeNetworkProxy.apply(to: cfg)
         return URLSession(configuration: cfg)
     }
 

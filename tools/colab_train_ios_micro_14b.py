@@ -283,9 +283,62 @@ def build_homophone_table(vocab: Sequence[str], max_group: int = DEFAULT_SUB_K) 
             group_mask[tid, : len(row)] = True
             group_weight[tid] = 1.0
 
+    # Explicitly merge polyphonic/high-impact IME confusion sets that `lazy_pinyin` splits
+    # (e.g. `地` defaults to `di` instead of `de`, leaving it out of `{的, 地, 得}`!) and boost
+    # high-frequency daily typing confusables (`3.0x` homophone subspace KL weight).
+    vocab_to_id = {t: i for i, t in enumerate(vocab)}
+    HIGH_IMPACT_CONFUSABLES: Tuple[Tuple[str, ...], ...] = (
+        ("的", "地", "得"),
+        ("在", "再"),
+        ("做", "作"),
+        ("他", "她", "它"),
+        ("那", "哪"),
+        ("以", "已"),
+        ("吧", "爸", "把", "拔"),
+        ("像", "象"),
+        ("须", "需"),
+        ("带", "代"),
+        ("长", "常"),
+        ("进", "近"),
+        ("连", "联"),
+        ("记", "纪"),
+        ("分", "份"),
+        ("必须", "必需"),
+        ("权利", "权力"),
+        ("座位", "作为"),
+        ("部署", "部属"),
+        ("反应", "反映"),
+        ("启用", "起用"),
+        ("盈利", "营利"),
+        ("截止", "截至"),
+        ("爆发", "暴发"),
+        ("制定", "制订"),
+    )
+    boosted_ids: set[int] = set()
+    for cset in HIGH_IMPACT_CONFUSABLES:
+        present = [vocab_to_id[w] for w in cset if w in vocab_to_id]
+        if len(present) < 2:
+            continue
+        for tid in present:
+            boosted_ids.add(tid)
+            existing = [
+                int(x)
+                for x, m in zip(group_ids[tid].tolist(), group_mask[tid].tolist())
+                if m and int(x) != tid
+            ]
+            merged = [tid] + [x for x in present if x != tid]
+            for x in existing:
+                if x not in merged and len(merged) < max_group:
+                    merged.append(x)
+            group_ids[tid].zero_()
+            group_mask[tid].zero_()
+            group_ids[tid, : len(merged)] = torch.tensor(merged, dtype=torch.long)
+            group_mask[tid, : len(merged)] = True
+            group_weight[tid] = 3.0
+
     print(
         f"[homophone-table] built {multi_groups:,} multi-entry homophone groups "
-        f"(active tokens={int(group_weight.sum().item()):,}/{v})",
+        f"(active tokens={int((group_weight > 0).sum().item()):,}/{v}, high_impact_boosted={len(boosted_ids)})",
         flush=True,
     )
     return {
@@ -429,11 +482,13 @@ def compute_distill_loss(
         idx_h = has_g.nonzero(as_tuple=False).squeeze(-1)
         sub_s = z_s_v[idx_h].gather(1, g_ids[idx_h]).masked_fill(~g_msk[idx_h], -1e4)
         sub_t = z_t_v[idx_h].gather(1, g_ids[idx_h]).masked_fill(~g_msk[idx_h], -1e4)
-        hom_loss = F.kl_div(
+        per_tok_hom = F.kl_div(
             F.log_softmax(sub_s, dim=-1),
             F.softmax(sub_t, dim=-1),
-            reduction="batchmean",
-        )
+            reduction="none",
+        ).sum(dim=-1)
+        w_h = g_w[idx_h]
+        hom_loss = (per_tok_hom * w_h).sum() / w_h.sum().clamp_min(1.0)
     else:
         hom_loss = z_s_v.sum() * 0.0
 
@@ -478,7 +533,14 @@ def push_to_hf_hub(out_dir: pathlib.Path, hf_subdir: str) -> None:
     from huggingface_hub import HfApi
 
     api = HfApi()
-    for fname in ("config.json", "vocab.json", "model.safetensors", "training_summary.json"):
+    for fname in (
+        "config.json",
+        "vocab.json",
+        "model.safetensors",
+        "training_summary.json",
+        "model_final.safetensors",
+        "final_summary.json",
+    ):
         fpath = out_dir / fname
         if fpath.is_file():
             remote = f"{hf_subdir.rstrip('/')}/{fname}"
@@ -590,6 +652,7 @@ def main() -> None:
     ap.add_argument("--corpus-chars", type=int, default=80_000_000)
     ap.add_argument("--seq-len", type=int, default=64)
     ap.add_argument("--steps", type=int, default=6_000)
+    ap.add_argument("--num-layers", type=int, default=4, help="Student transformer layer count (4 or 6)")
     ap.add_argument("--batch-size", type=int, default=64)
     ap.add_argument("--grad-accum", type=int, default=2)
     ap.add_argument("--lr", type=float, default=6e-4)
@@ -606,10 +669,26 @@ def main() -> None:
         help="Optional existing model.safetensors to warm-start from (Wave 2 QAT4 refinement)",
     )
     ap.add_argument(
+        "--anchor-kl-weight",
+        type=float,
+        default=0.0,
+        help="Optional frozen warm-start Self-KL anchor weight (locks general-domain basin during refinement)",
+    )
+    ap.add_argument(
         "--bilingual-focus",
         action="store_true",
         help="Mix HF chime_text_datasets_v13 + wave12 spoken/engineering bilingual lines into training blocks",
     )
+    ap.add_argument(
+        "--extra-jsonl",
+        type=pathlib.Path,
+        default=None,
+        help="Optional clean JSONL (e.g. t1_dev_combined.jsonl) to gently mix into train_blocks (Wave 8d)",
+    )
+    ap.add_argument("--extra-blocklist", type=pathlib.Path, default=None, help="Holdout blocklist JSON used to strictly filter --extra-jsonl")
+    ap.add_argument("--extra-mix-frac", type=float, default=0.10, help="Target fraction of --extra-jsonl blocks (default 0.10)")
+    ap.add_argument("--local-base-vocab", type=pathlib.Path, default=None, help="Optional local 36K base vocab.json (avoids private HF download)")
+    ap.add_argument("--local-focus-dir", type=pathlib.Path, default=None, help="Optional local dir of clean bilingual JSONLs to mix into focus blocks")
     ap.add_argument("--seed", type=int, default=2028)
     args = ap.parse_args()
 
@@ -635,14 +714,22 @@ def main() -> None:
 
     # 1. Build / reuse curated 16,384 bilingual vocabulary
     vocab_path = args.work_dir / "vocab_16k.json"
-    if vocab_path.is_file():
+    warm_vocab_path = (args.warm_start.parent / "vocab.json") if args.warm_start is not None else None
+    if warm_vocab_path is not None and warm_vocab_path.is_file():
+        vocab = json.loads(warm_vocab_path.read_text("utf-8"))
+        vocab_path.write_text(json.dumps(vocab, ensure_ascii=False), encoding="utf-8")
+        print(f"[vocab] exact warm-start vocab from {warm_vocab_path} ({len(vocab)} tokens)", flush=True)
+    elif vocab_path.is_file():
         vocab = json.loads(vocab_path.read_text("utf-8"))
         print(f"[vocab] reused {vocab_path} ({len(vocab)} tokens)", flush=True)
     else:
-        base_vocab_file = hf_hub_download(
-            HF_REPO, HF_BASE_VOCAB_PATH, local_dir=str(args.work_dir / "hf_cache")
-        )
-        base_vocab_36k = json.loads(pathlib.Path(base_vocab_file).read_text("utf-8"))
+        if args.local_base_vocab and args.local_base_vocab.is_file():
+            base_vocab_36k = json.loads(args.local_base_vocab.read_text("utf-8"))
+        else:
+            base_vocab_file = hf_hub_download(
+                HF_REPO, HF_BASE_VOCAB_PATH, local_dir=str(args.work_dir / "hf_cache")
+            )
+            base_vocab_36k = json.loads(pathlib.Path(base_vocab_file).read_text("utf-8"))
         vocab = curate_16k_vocab(base_vocab_36k, target_size=16_384)
         vocab_path.write_text(json.dumps(vocab, ensure_ascii=False), encoding="utf-8")
         print(f"[vocab] curated and saved {vocab_path} ({len(vocab)} tokens)", flush=True)
@@ -679,53 +766,76 @@ def main() -> None:
             import tarfile
 
             focus_passages: List[str] = []
-            try:
-                dlv = hf_hub_download(
-                    HF_REPO,
-                    "voice/datasets/wave12_graduation_deliver.jsonl",
-                    local_dir=str(args.work_dir / "hf_cache"),
-                )
-                for line in pathlib.Path(dlv).read_text("utf-8").splitlines():
-                    if not line.strip():
+            if args.local_focus_dir and args.local_focus_dir.is_dir():
+                for jp in sorted(args.local_focus_dir.rglob("*.jsonl")):
+                    if "eval" in jp.name.lower() or "selection_intent" in jp.name.lower():
                         continue
-                    row = json.loads(line)
-                    for key in ("target", "draft", "prev"):
-                        txt = str(row.get(key, "")).strip()
-                        if len(txt) >= 8:
-                            focus_passages.append(txt)
-            except Exception as exc:
-                print(f"[focus WARN] wave12_graduation_deliver: {exc}", flush=True)
-            try:
-                tar_p = hf_hub_download(
-                    HF_REPO,
-                    "voice/datasets/chime_text_datasets_v13.tar.gz",
-                    local_dir=str(args.work_dir / "hf_cache"),
-                )
-                with tarfile.open(tar_p, "r:gz") as tf:
-                    for member in tf.getmembers():
-                        if not member.isfile() or not member.name.endswith((".jsonl", ".txt")):
+                    for ln in jp.read_text("utf-8", errors="ignore").splitlines()[:30_000]:
+                        ln = ln.strip()
+                        if not ln:
                             continue
-                        f = tf.extractfile(member)
-                        if f is None:
+                        try:
+                            obj = json.loads(ln)
+                        except Exception:
                             continue
-                        raw_lines = f.read().decode("utf-8", errors="ignore").splitlines()
-                        for ln in raw_lines[:30_000]:
-                            ln = ln.strip()
-                            if not ln:
+                        for k in ("target", "text", "output", "clean", "zh", "sentence"):
+                            v = obj.get(k)
+                            if isinstance(v, str):
+                                s = v.strip()
+                                for pfx in ("[APPEND]", "[REWRITE]", "EDIT:", "REPLACE:"):
+                                    if s.startswith(pfx):
+                                        s = s[len(pfx) :].strip()
+                                if len(s) >= 8 and s not in ("KEEP", "CANCEL", "[NOOP]"):
+                                    focus_passages.append(s)
+                print(f"[focus] loaded {len(focus_passages)} local bilingual spoken/tech passages from {args.local_focus_dir}", flush=True)
+            else:
+                try:
+                    dlv = hf_hub_download(
+                        HF_REPO,
+                        "voice/datasets/wave12_graduation_deliver.jsonl",
+                        local_dir=str(args.work_dir / "hf_cache"),
+                    )
+                    for line in pathlib.Path(dlv).read_text("utf-8").splitlines():
+                        if not line.strip():
+                            continue
+                        row = json.loads(line)
+                        for key in ("target", "draft", "prev"):
+                            txt = str(row.get(key, "")).strip()
+                            if len(txt) >= 8:
+                                focus_passages.append(txt)
+                except Exception as exc:
+                    print(f"[focus WARN] wave12_graduation_deliver: {exc}", flush=True)
+                try:
+                    tar_p = hf_hub_download(
+                        HF_REPO,
+                        "voice/datasets/chime_text_datasets_v13.tar.gz",
+                        local_dir=str(args.work_dir / "hf_cache"),
+                    )
+                    with tarfile.open(tar_p, "r:gz") as tf:
+                        for member in tf.getmembers():
+                            if not member.isfile() or not member.name.endswith((".jsonl", ".txt")):
                                 continue
-                            if member.name.endswith(".jsonl"):
-                                try:
-                                    obj = json.loads(ln)
-                                except Exception:
+                            f = tf.extractfile(member)
+                            if f is None:
+                                continue
+                            raw_lines = f.read().decode("utf-8", errors="ignore").splitlines()
+                            for ln in raw_lines[:30_000]:
+                                ln = ln.strip()
+                                if not ln:
                                     continue
-                                for k in ("target", "text", "output", "clean", "zh", "sentence"):
-                                    v = obj.get(k)
-                                    if isinstance(v, str) and len(v.strip()) >= 8:
-                                        focus_passages.append(v.strip())
-                            elif len(ln) >= 8:
-                                focus_passages.append(ln)
-            except Exception as exc:
-                print(f"[focus WARN] chime_text_datasets_v13: {exc}", flush=True)
+                                if member.name.endswith(".jsonl"):
+                                    try:
+                                        obj = json.loads(ln)
+                                    except Exception:
+                                        continue
+                                    for k in ("target", "text", "output", "clean", "zh", "sentence"):
+                                        v = obj.get(k)
+                                        if isinstance(v, str) and len(v.strip()) >= 8:
+                                            focus_passages.append(v.strip())
+                                elif len(ln) >= 8:
+                                    focus_passages.append(ln)
+                except Exception as exc:
+                    print(f"[focus WARN] chime_text_datasets_v13: {exc}", flush=True)
             if focus_passages:
                 random.Random(args.seed).shuffle(focus_passages)
                 focus_blocks = pack_blocks(focus_passages, tok, seq_len=args.seq_len)
@@ -738,6 +848,38 @@ def main() -> None:
             rep = max(1, int(train_blocks.shape[0] * 0.65) // max(1, int(focus_blocks.shape[0])))
             train_blocks = torch.cat([train_blocks, focus_blocks.repeat(min(rep, 8), 1)], dim=0)
             print(f"[pack] merged bilingual-focus train_blocks: {tuple(train_blocks.shape)}", flush=True)
+    if args.extra_jsonl is not None and args.extra_jsonl.is_file():
+        blocked_t: set[str] = set()
+        if args.extra_blocklist is not None and args.extra_blocklist.is_file():
+            bl = json.loads(args.extra_blocklist.read_text("utf-8"))
+            for t in bl.get("expected_texts", bl.get("texts", [])):
+                blocked_t.add(str(t).strip())
+            assert len(blocked_t) > 0, f"Empty blocklist {args.extra_blocklist}"
+        extra_passages: List[str] = []
+        for ln in args.extra_jsonl.read_text("utf-8").splitlines():
+            if not ln.strip():
+                continue
+            row = json.loads(ln)
+            exp = row.get("expected")
+            if isinstance(exp, list) and exp:
+                txt = str(exp[0]).strip()
+            else:
+                txt = str(row.get("target") or row.get("text") or "").strip()
+            if len(txt) < 4 or (len(txt) >= 4 and txt in blocked_t):
+                continue
+            extra_passages.append(txt)
+        if extra_passages:
+            random.Random(args.seed + 7).shuffle(extra_passages)
+            ex_blocks = pack_blocks(extra_passages, tok, seq_len=args.seq_len)
+            if int(ex_blocks.shape[0]) > 0:
+                target_extra = int(train_blocks.shape[0] * args.extra_mix_frac / max(0.05, 1.0 - args.extra_mix_frac))
+                rep_ex = max(1, min(32, target_extra // int(ex_blocks.shape[0])))
+                train_blocks = torch.cat([train_blocks, ex_blocks.repeat(rep_ex, 1)], dim=0)
+                print(
+                    f"[pack] merged clean extra_jsonl ({len(extra_passages)} passages, {int(ex_blocks.shape[0])}x{rep_ex} blocks, "
+                    f"blocked={len(blocked_t)}) -> train_blocks={tuple(train_blocks.shape)}",
+                    flush=True,
+                )
     n_train = int(train_blocks.shape[0])
     assert n_train >= 1_000, f"train_blocks too small: {n_train}"
 
@@ -769,7 +911,7 @@ def main() -> None:
     # 4. Initialize Chime-iOS-4L student (12.59M tied params) with QAT wrappers
     cfg = ChimeIOS4LConfig(
         hidden_size=384,
-        num_hidden_layers=4,
+        num_hidden_layers=args.num_layers,
         num_attention_heads=6,
         num_key_value_heads=2,
         head_dim=64,
@@ -779,15 +921,38 @@ def main() -> None:
     )
     cfg.validate()
     student = ChimeIOS4LForCausalLM(cfg).to(device)
+    warm_start_sd_cpu: Optional[Dict[str, torch.Tensor]] = None
+    anchor_model: Optional[ChimeIOS4LForCausalLM] = None
     if args.warm_start is not None:
         assert args.warm_start.is_file(), f"warm-start checkpoint not found: {args.warm_start}"
-        load_clean_state_dict(student, load_file(str(args.warm_start)))
+        warm_start_sd_cpu = load_file(str(args.warm_start))
+        load_clean_state_dict(student, warm_start_sd_cpu)
         print(f"[warm-start] loaded clean weights from {args.warm_start}", flush=True)
+        if args.anchor_kl_weight > 0.0:
+            anchor_model = ChimeIOS4LForCausalLM(cfg).to(device)
+            load_clean_state_dict(anchor_model, warm_start_sd_cpu)
+            anchor_model.eval()
+            for p in anchor_model.parameters():
+                p.requires_grad_(False)
+            print(f"[warm-start] frozen anchor model enabled (anchor_kl_weight={args.anchor_kl_weight})", flush=True)
     attach_qat_wrappers(student, bits=4, group_size=64)
     qat_start_step = int(args.steps * args.qat_start_frac)
     set_qat_enabled(student, qat_start_step <= 0)  # Phase 1: BF16 KD; Phase 2 (or warm-start): QAT4
 
-    snlm_c = nn.Parameter(torch.tensor(11.5, device=device, dtype=torch.float32))
+    init_log_z = 11.5
+    if args.warm_start is not None:
+        for meta_name, key in (("config.json", "snlm_log_z"), ("training_summary.json", "log_z_mean")):
+            mp = args.warm_start.parent / meta_name
+            if mp.is_file():
+                try:
+                    val = json.loads(mp.read_text("utf-8")).get(key)
+                    if val is not None:
+                        init_log_z = float(val)
+                        break
+                except Exception:
+                    pass
+    snlm_c = nn.Parameter(torch.tensor(init_log_z, device=device, dtype=torch.float32))
+    print(f"[snlm] initialized snlm_c={init_log_z:.4f}", flush=True)
     optimizer = torch.optim.AdamW(
         [
             {"params": [p for n, p in student.named_parameters() if p.ndim >= 2], "lr": args.lr, "weight_decay": 0.01},
@@ -917,6 +1082,22 @@ def main() -> None:
                 hom_weight=args.hom_weight,
                 snlm_lambda=args.snlm_lambda,
             )
+            if anchor_model is not None and args.anchor_kl_weight > 0.0:
+                with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                    a_logits = anchor_model(batch)[:, :-1, :]
+                vtok_a = valid_tok.reshape(-1)
+                if vtok_a.any():
+                    z_sa = s_logits.reshape(-1, len(vocab)).float()[vtok_a]
+                    z_aa = a_logits.reshape(-1, len(vocab)).float()[vtok_a]
+                    z_sa = z_sa.masked_fill(~valid_vocab_mask.unsqueeze(0), -1e4)
+                    z_aa = z_aa.masked_fill(~valid_vocab_mask.unsqueeze(0), -1e4)
+                    anchor_kl = F.kl_div(
+                        F.log_softmax(z_sa, dim=-1),
+                        F.softmax(z_aa, dim=-1),
+                        reduction="batchmean",
+                    )
+                    loss = loss + args.anchor_kl_weight * anchor_kl
+                    parts["akl"] = float(anchor_kl.detach().item())
             assert torch.isfinite(loss), f"NaN/Inf loss at step {step}: {parts}"
             (loss / args.grad_accum).backward()
             accum_loss += float(loss.detach().item()) / args.grad_accum
@@ -974,10 +1155,61 @@ def main() -> None:
                 )
                 print(f"  -> saved best checkpoint ({phase}) val_nll={val_nll:.4f}", flush=True)
 
+    # Also save final checkpoint (especially valuable for warm-start domain refinement where
+    # spoken/bilingual probes & val_hom jump even if general-prose val_nll shifts by ~0.001)
+    fin_nll, fin_hom, fin_zm, fin_zs, fin_p_ok, fin_p_tot = eval_student()
+    cfg_fin = ChimeIOS4LConfig(**cfg.to_dict())
+    cfg_fin.snlm_log_z = round(fin_zm, 4)
+    save_file(extract_clean_state_dict(student), str(args.out_dir / "model_final.safetensors"))
+    (args.out_dir / "final_summary.json").write_text(
+        json.dumps(
+            {
+                "step": args.steps,
+                "val_nll": round(fin_nll, 4),
+                "val_hom_pct": round(fin_hom, 2),
+                "probes_passed": fin_p_ok,
+                "probes_total": fin_p_tot,
+                "log_z_mean": round(fin_zm, 4),
+                "log_z_std": round(fin_zs, 4),
+            },
+            indent=2,
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    print(
+        f"[FINAL] val_nll={fin_nll:.4f} val_hom={fin_hom:.2f}% probes={fin_p_ok}/{fin_p_tot} logZ={fin_zm:.4f}±{fin_zs:.4f}",
+        flush=True,
+    )
+
     # Strict reload round-trip verification before uploading
     verify_model = ChimeIOS4LForCausalLM(cfg).cpu()
-    load_clean_state_dict(verify_model, load_file(str(args.out_dir / "model.safetensors")))
+    best_sd_cpu = load_file(str(args.out_dir / "model.safetensors"))
+    load_clean_state_dict(verify_model, best_sd_cpu)
     print(f"[verify] clean reload OK! best={best_metrics}", flush=True)
+
+    # Export same-basin 50/50 Model Soup with warm-start checkpoint
+    if warm_start_sd_cpu is not None:
+        soup_sd: Dict[str, torch.Tensor] = {}
+        cos_vals: List[float] = []
+        for k, v_best in best_sd_cpu.items():
+            v_base = warm_start_sd_cpu[k].to(dtype=torch.float32)
+            v_new = v_best.to(dtype=torch.float32)
+            if v_new.ndim >= 2:
+                c = float(F.cosine_similarity(v_base.reshape(-1), v_new.reshape(-1), dim=0).item())
+                cos_vals.append(c)
+            soup_sd[k] = (0.5 * v_base + 0.5 * v_new).to(dtype=v_best.dtype)
+        mean_cos = sum(cos_vals) / max(1, len(cos_vals))
+        save_file(soup_sd, str(args.out_dir / "model_soup50.safetensors"))
+        soup_model = ChimeIOS4LForCausalLM(cfg).to(device)
+        load_clean_state_dict(soup_model, soup_sd)
+        soup_model.eval()
+        p_ok_s, p_tot_s = evaluate_homophone_probes(soup_model, tok, device)
+        print(
+            f"[soup50] saved model_soup50.safetensors (mean_weight_cos={mean_cos:.4f}, probes={p_ok_s}/{p_tot_s})",
+            flush=True,
+        )
+        del soup_model
 
     if not args.skip_hf_push:
         push_to_hf_hub(args.out_dir, args.hf_subdir)

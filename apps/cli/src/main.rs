@@ -282,6 +282,10 @@ enum Commands {
         /// and report realistic per-keystroke `p50/p95/p99` latency alongside final accuracy.
         #[arg(long, default_value_t = false)]
         incremental: bool,
+        /// Optional external NDJSON stdio reranker command (e.g. `CoreML` ANE server for iOS
+        /// mid-sentence beam guidance + final rerank evaluation).
+        #[arg(long)]
+        external_reranker: Option<String>,
     },
 }
 
@@ -694,6 +698,7 @@ fn main() -> Result<()> {
             route_a,
             beam_width,
             incremental,
+            external_reranker,
         } => {
             let tier2_opt = tier2.as_deref().map(|dir| {
                 (
@@ -721,6 +726,7 @@ fn main() -> Result<()> {
                 route_a,
                 beam_width,
                 incremental,
+                external_reranker.as_deref(),
             )?;
         }
     }
@@ -1570,6 +1576,120 @@ struct CatStats {
     latencies_us: Vec<u64>,
 }
 
+struct StdioExternalReranker {
+    io: std::sync::Mutex<(
+        std::io::BufWriter<std::process::ChildStdin>,
+        std::io::BufReader<std::process::ChildStdout>,
+        std::process::Child,
+    )>,
+}
+
+impl std::fmt::Debug for StdioExternalReranker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("StdioExternalReranker")
+    }
+}
+
+impl StdioExternalReranker {
+    fn spawn(cmd_line: &str) -> Result<Self> {
+        let mut child = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(cmd_line)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::inherit())
+            .spawn()
+            .with_context(|| format!("failed to spawn external reranker: {cmd_line}"))?;
+        let stdin = child
+            .stdin
+            .take()
+            .context("external reranker missing stdin")?;
+        let stdout = child
+            .stdout
+            .take()
+            .context("external reranker missing stdout")?;
+        Ok(Self {
+            io: std::sync::Mutex::new((
+                std::io::BufWriter::new(stdin),
+                std::io::BufReader::new(stdout),
+                child,
+            )),
+        })
+    }
+
+    fn query(&self, left_context: &str, candidates: &[Candidate]) -> Vec<f32> {
+        use std::io::{BufRead, Write};
+        fn esc_json(s: &str) -> String {
+            let mut out = String::with_capacity(s.len() + 2);
+            out.push('"');
+            for ch in s.chars() {
+                match ch {
+                    '"' => out.push_str("\\\""),
+                    '\\' => out.push_str("\\\\"),
+                    '\n' => out.push_str("\\n"),
+                    '\r' => out.push_str("\\r"),
+                    '\t' => out.push_str("\\t"),
+                    c => out.push(c),
+                }
+            }
+            out.push('"');
+            out
+        }
+        if candidates.is_empty() {
+            return Vec::new();
+        }
+        let Ok(mut guard) = self.io.lock() else {
+            return vec![0.0; candidates.len()];
+        };
+        let cands_json: Vec<String> = candidates.iter().map(|c| esc_json(&c.text)).collect();
+        let payload = format!(
+            "{{\"left_ctx\":{},\"cands\":[{}]}}",
+            esc_json(left_context),
+            cands_json.join(",")
+        );
+        let (writer, reader, _) = &mut *guard;
+        if writeln!(writer, "{payload}").is_err() || writer.flush().is_err() {
+            return vec![0.0; candidates.len()];
+        }
+        let mut line = String::new();
+        if reader.read_line(&mut line).is_err() {
+            return vec![0.0; candidates.len()];
+        }
+        if let Some(s_pos) = line.find('[')
+            && let Some(e_pos) = line[s_pos + 1..].find(']')
+        {
+            let inner = &line[s_pos + 1..s_pos + 1 + e_pos];
+            let mut scores: Vec<f32> = inner
+                .split(',')
+                .filter_map(|tok| tok.trim().parse::<f32>().ok())
+                .collect();
+            scores.resize(candidates.len(), 0.0);
+            return scores;
+        }
+        vec![0.0; candidates.len()]
+    }
+}
+
+impl chime_decoder::NeuralReranker for StdioExternalReranker {
+    fn score_batch(
+        &self,
+        left_context: &str,
+        _app_bundle_id: &str,
+        candidates: &[Candidate],
+    ) -> Vec<f32> {
+        self.query(left_context, candidates)
+    }
+
+    fn score_open_prefix_batch(
+        &self,
+        left_context: &str,
+        _app_bundle_id: &str,
+        candidates: &[Candidate],
+    ) -> Vec<f32> {
+        self.query(left_context, candidates)
+    }
+}
+
 #[allow(
     clippy::too_many_lines,
     clippy::too_many_arguments,
@@ -1590,6 +1710,7 @@ fn run_large_bench(
     route_a: bool,
     beam_width: usize,
     incremental: bool,
+    external_reranker_cmd: Option<&str>,
 ) -> Result<()> {
     let raw_tsv = fs::read_to_string(tsv_path)
         .with_context(|| format!("failed to read benchmark TSV {}", tsv_path.display()))?;
@@ -1614,7 +1735,10 @@ fn run_large_bench(
         None
     };
 
-    let decoder = if !route_a
+    let decoder = if let Some(ext_cmd) = external_reranker_cmd {
+        let ext = StdioExternalReranker::spawn(ext_cmd)?;
+        LatticeDecoder::new().with_reranker(Box::new(ext))
+    } else if !route_a
         && let Some(np) = neural_path
         && np.join("model.safetensors").exists()
     {
@@ -1917,7 +2041,7 @@ fn run_large_bench(
                 }
                 let c_json: Vec<String> = chosen
                     .iter()
-                    .take(6)
+                    .take(16)
                     .map(|c| format!("{{\"text\":{},\"score\":{:.5}}}", esc_s1(&c.text), c.score))
                     .collect();
                 let exp_json: Vec<String> = expected_alts.iter().map(|e| esc_s1(e)).collect();

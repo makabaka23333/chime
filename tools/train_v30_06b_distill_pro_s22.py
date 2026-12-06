@@ -26,7 +26,7 @@ import tempfile
 import time
 from typing import List, Tuple
 
-os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
+os.environ.setdefault("HF_HUB_DISABLE_XET", "0")
 os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
 import torch
@@ -87,6 +87,10 @@ def main() -> None:
     ap.add_argument("--steps", type=int, default=1200)
     ap.add_argument("--lr", type=float, default=6e-5)
     ap.add_argument("--seed", type=int, default=20261309)
+    ap.add_argument("--merge-acoustic-lora", action="store_true", help="Merge Wave 9 acoustic_enc_r24 LoRA into frozen Pro 1.7B teacher")
+    ap.add_argument("--teacher-self-distill", action="store_true", help="Generate 100%-punctuated targets from frozen Pro 1.7B teacher before distilling")
+    ap.add_argument("--self-distill-limit", type=int, default=2400, help="Max audio clips to teacher-generate when --teacher-self-distill is set")
+    ap.add_argument("--hf-subdir", type=str, default="voice/draft_06b_pro_s22_q3_v1")
     ap.add_argument("--smoke-test", action="store_true")
     args = ap.parse_args()
 
@@ -104,6 +108,7 @@ def main() -> None:
     torch.cuda.manual_seed_all(args.seed)
     args.out_dir.mkdir(parents=True, exist_ok=True)
 
+    sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
     sys.path.insert(0, str(args.work_dir))
     from huggingface_hub import hf_hub_download, snapshot_download
     from qwen_asr.core.transformers_backend import Qwen3ASRForConditionalGeneration, Qwen3ASRProcessor  # type: ignore[import-not-found]
@@ -121,7 +126,12 @@ def main() -> None:
         golden_ckpt = pathlib.Path(
             hf_hub_download(HF_REPO, "voice/pro-1.7b/s2_2_q3_qat_fp16/model.safetensors", local_dir=str(args.work_dir / "hf_cache"))
         )
-    vocab_map = json.loads((args.work_dir / "vocab_map.json").read_text("utf-8"))
+    vmap_path = args.work_dir / "vocab_map.json"
+    if not vmap_path.is_file():
+        import shutil
+        dl_vm = hf_hub_download(HF_REPO, "voice/vocab_map.json", repo_type="model")
+        shutil.copy2(dl_vm, vmap_path)
+    vocab_map = json.loads(vmap_path.read_text("utf-8"))
     keep_ids = [int(x) for x in vocab_map["keep_ids"]]
     new_vocab = int(vocab_map.get("new_vocab_size", len(keep_ids)))
     sp = vocab_map["specials"]
@@ -190,9 +200,119 @@ def main() -> None:
     clean_t = {k: v.to(dtype=torch.bfloat16) for k, v in sd_t.items() if not k.startswith("lm_head.")}
     miss, unexp = teacher.thinker.load_state_dict(clean_t, strict=False)
     assert not unexp and len(miss) <= 2
+    if args.merge_acoustic_lora:
+        lora_st_p = hf_hub_download(HF_REPO, "voice/loras/acoustic_enc_pro_17b_r24/acoustic_enc_r24.safetensors", repo_type="model")
+        lora_cfg_p = hf_hub_download(HF_REPO, "voice/loras/acoustic_enc_pro_17b_r24/acoustic_enc_r24.json", repo_type="model")
+        lora_cfg = json.loads(pathlib.Path(lora_cfg_p).read_text("utf-8"))
+        lora_sd = load_file(str(lora_st_p), device=str(device))
+        scale = float(lora_cfg.get("scale", float(lora_cfg.get("alpha", 24.0)) / float(lora_cfg.get("rank", 24))))
+        t_params = dict(teacher.thinker.named_parameters())
+        merged_n = 0
+        with torch.no_grad():
+            for lk, va in lora_sd.items():
+                if lk.endswith(".lora_A.weight"):
+                    base_k = lk[: -len(".lora_A.weight")]
+                    vb = lora_sd.get(f"{base_k}.lora_B.weight")
+                elif lk.endswith(".lora_a"):
+                    base_k = lk[: -len(".lora_a")]
+                    vb = lora_sd.get(f"{base_k}.lora_b")
+                else:
+                    continue
+                w_key = f"{base_k}.weight"
+                if vb is not None and w_key in t_params:
+                    delta = (vb.float() @ va.float()) * scale
+                    t_params[w_key].add_(delta.to(t_params[w_key].dtype))
+                    merged_n += 1
+        print(f"[Teacher] merged Wave 9 acoustic_enc_r24 LoRA into {merged_n} audio_tower tensors (scale={scale:.2f})", flush=True)
+        assert merged_n >= 16, f"Expected >=16 merged LoRA tensors, got {merged_n}"
     teacher = teacher.eval()
     for p in teacher.parameters():
         p.requires_grad_(False)
+
+    # Run batched BF16 teacher self-generation BEFORE wrapping teacher in QAT3 (~10x faster!)
+    if args.teacher_self_distill:
+        im_end_new = int(sp["<|im_end|>"])
+        stop_ids = [im_end_new, eos_new]
+
+        @torch.no_grad()
+        def teacher_generate_targets(pool: List[dict], limit: int, label: str, gen_bs: int = 16) -> List[dict]:
+            t_gen0 = time.perf_counter()
+            rng_g = random.Random(args.seed + (1 if label == "train" else 2))
+            chosen = list(pool)
+            if len(chosen) > limit:
+                rng_g.shuffle(chosen)
+                chosen = chosen[:limit]
+            out_items: List[dict] = []
+            punct_hits = q_hits = 0
+            orig_pad_side = getattr(proc.tokenizer, "padding_side", "right")
+            proc.tokenizer.padding_side = "left"
+            try:
+                for st_g in range(0, len(chosen), gen_bs):
+                    sub = chosen[st_g : st_g + gen_bs]
+                    prompts = [build_prompt_text(proc, "", response=None) for _ in sub]
+                    wavs = [it["audio"] for it in sub]
+                    bi = proc(text=prompts, audio=wavs, return_tensors="pt", padding=True)
+                    oids = bi["input_ids"].to(device)
+                    am = bi["attention_mask"].to(device)
+                    mapped = old_to_new_gpu[oids.clamp(0, orig_vocab - 1)]
+                    s_ids = torch.where(mapped >= 0, mapped, torch.full_like(mapped, eos_new))
+                    feats = bi["input_features"].to(device=device, dtype=torch.bfloat16)
+                    fam = bi["feature_attention_mask"].to(device)
+                    with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                        gen = teacher.thinker.generate(
+                            input_ids=s_ids,
+                            attention_mask=am,
+                            input_features=feats,
+                            feature_attention_mask=fam,
+                            max_new_tokens=96,
+                            do_sample=False,
+                            eos_token_id=stop_ids,
+                            pad_token_id=eos_new,
+                        )
+                    in_len = s_ids.shape[1]
+                    for ri, it in enumerate(sub):
+                        new_toks = gen[ri, in_len:].tolist()
+                        cut_toks = []
+                        for t in new_toks:
+                            if t in stop_ids:
+                                break
+                            cut_toks.append(t)
+                        if not cut_toks:
+                            continue
+                        orig_toks = [keep_ids[t] for t in cut_toks if 0 <= t < len(keep_ids)]
+                        resp_txt = tok.decode(orig_toks, skip_special_tokens=False).strip()
+                        if "<asr_text>" not in resp_txt:
+                            continue
+                        body = resp_txt.split("<asr_text>", 1)[1].strip()
+                        if not body or "<asr_text>" in body:
+                            continue
+                        if any(ch in body for ch in ("，", "。", "？", "！", ",", ".", "?", "!")):
+                            punct_hits += 1
+                        if "？" in body or "?" in body:
+                            q_hits += 1
+                        rec = dict(it)
+                        rec["target_raw"] = resp_txt
+                        out_items.append(rec)
+                    done_n = min(st_g + gen_bs, len(chosen))
+                    if done_n % 240 < gen_bs or done_n == len(chosen):
+                        print(
+                            f"  [Self-Distill {label}] {done_n}/{len(chosen)} kept={len(out_items)} "
+                            f"punct={100.0 * punct_hits / max(1, len(out_items)):.1f}% "
+                            f"qmark={100.0 * q_hits / max(1, len(out_items)):.1f}% ({time.perf_counter() - t_gen0:.0f}s)",
+                            flush=True,
+                        )
+            finally:
+                proc.tokenizer.padding_side = orig_pad_side
+            for s_rec in out_items[:3]:
+                print(f"    [Sample {label}] {s_rec['target_raw']!r}", flush=True)
+            return out_items
+
+        val_spoken = teacher_generate_targets(val_spoken, len(val_spoken), "val", gen_bs=16)
+        train_spoken = teacher_generate_targets(train_spoken, args.self_distill_limit, "train", gen_bs=16)
+        assert len(val_spoken) >= 24 and len(train_spoken) >= 600, (
+            f"Self-distill yield too low: train={len(train_spoken)} val={len(val_spoken)}"
+        )
+
     qm_t = wrap_module_for_qat(teacher.thinker, audio_bits=4, embed_bits=6, decoder_bits=3, group_size=64)
     set_qat_enabled(qm_t, True)
 
@@ -356,8 +476,8 @@ def main() -> None:
         "export_dtype": "bfloat16",
     }
     (args.out_dir / "distill_meta.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
-    hf_push(args.out_dir / "model_bf16.safetensors", "voice/draft_06b_pro_s22_q3_v1/model_bf16.safetensors")
-    hf_push(args.out_dir / "distill_meta.json", "voice/draft_06b_pro_s22_q3_v1/distill_meta.json")
+    hf_push(args.out_dir / "model_bf16.safetensors", f"{args.hf_subdir}/model_bf16.safetensors")
+    hf_push(args.out_dir / "distill_meta.json", f"{args.hf_subdir}/distill_meta.json")
     print(f"V30_06B_DISTILL_PRO_S22_DONE best_q3_agree={best_agree:.2f}% base={b_ag:.2f}% elapsed={time.perf_counter()-t0:.1f}s", flush=True)
 
 

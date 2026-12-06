@@ -1,0 +1,20 @@
+{"id": "x_en_01", "lang": "en", "replace_prev": true, "prev": "Let's schedule the design review for Tuesday at 2 p.m.", "draft": "Actually, make it Wednesday at 3 p.m.", "must_contain": ["Wednesday", "3 p.m.", "design review"], "must_not_contain": ["Tuesday", "2 p.m.", "Actually"]}
+{"id": "x_en_02", "lang": "en", "replace_prev": true, "prev": "Send the quarterly report to Alice before noon.", "draft": "Sorry, send it to Bob instead.", "must_contain": ["Bob", "quarterly report"], "must_not_contain": ["Alice", "Sorry"]}
+{"id": "x_en_03", "lang": "en", "replace_prev": true, "prev": "Set the request timeout to 30 seconds in staging.", "draft": "No wait, make it 60 seconds.", "must_contain": ["60 seconds", "staging"], "must_not_contain": ["30 seconds", "wait"]}
+{"id": "x_en_04", "lang": "en", "replace_prev": true, "prev": "We should delete the old migration logs tonight.", "draft": "Wait don't delete them, archive them first.", "must_contain": ["archive", "migration logs"], "must_not_contain": ["delete", "Wait"]}
+{"id": "x_zh_01", "lang": "zh", "replace_prev": true, "prev": "明天上午十点在三楼会议室开产品评审会。", "draft": "不对，改成下午两点吧。", "must_contain": ["下午两点", "三楼会议室", "产品评审会"], "must_not_contain": ["上午十点", "不对"]}
+{"id": "x_zh_02", "lang": "zh", "replace_prev": true, "prev": "帮我把这份报价单发给市场部的小李。", "draft": "哦说错了，发给法务部的王姐。", "must_contain": ["法务部", "王姐", "报价单"], "must_not_contain": ["市场部", "小李", "说错了"]}
+{"id": "x_zh_03", "lang": "zh", "replace_prev": true, "prev": "今晚聚餐订在川菜馆，七点半集合。", "draft": "改一下，换成粤菜馆吧。", "must_contain": ["粤菜馆", "七点半"], "must_not_contain": ["川菜馆", "改一下"]}
+{"id": "x_zh_04", "lang": "zh", "replace_prev": true, "prev": "把接口限流阈值调成每秒一百次。", "draft": "不对，调高到每秒五百次。", "must_contain": ["五百", "限流"], "must_not_contain": ["一百", "不对"]}
+{"id": "x_mix_01", "lang": "mixed", "replace_prev": true, "prev": "先把这个 PR 合并到 staging 分支测一下。", "draft": "wait，直接合到 main 分支吧。", "must_contain": ["main", "PR"], "must_not_contain": ["staging", "wait"]}
+{"id": "x_mix_02", "lang": "mixed", "replace_prev": true, "prev": "把训练的 batch size 设成 16。", "draft": "actually 改成 32 更能吃满显卡。", "must_contain": ["32", "batch size"], "must_not_contain": ["16", "actually"]}
+{"id": "x_mix_03", "lang": "mixed", "replace_prev": true, "prev": "帮我查一下 Redis 里的缓存命中率。", "draft": "sorry，查一下 Postgres 的连接数。", "must_contain": ["Postgres"], "must_not_contain": ["Redis", "sorry"]}
+{"id": "x_mix_04", "lang": "mixed", "replace_prev": true, "prev": "在 Xcode 里打一个 Debug 包给测试。", "draft": "不对，打 Release 包传 TestFlight。", "must_contain": ["Release", "TestFlight"], "must_not_contain": ["Debug", "不对"]}
+{"id": "x_neg_01", "lang": "en", "replace_prev": false, "prev": "Let's schedule the design review for Tuesday at 2 p.m.", "draft": "I'll share the updated slide deck before we start.", "must_contain": ["slide deck"], "must_not_contain": []}
+{"id": "x_neg_02", "lang": "en", "replace_prev": false, "prev": "We deployed the new KV prefix cache this morning.", "draft": "Actually, latency dropped from 97 milliseconds to 23 milliseconds.", "must_contain": ["23"], "must_not_contain": []}
+{"id": "x_neg_03", "lang": "en", "replace_prev": false, "prev": "Did the CI pipeline finish running?", "draft": "No, it's still building the iOS archive.", "must_contain": ["iOS"], "must_not_contain": []}
+{"id": "x_neg_04", "lang": "zh", "replace_prev": false, "prev": "明天下午三点在三楼会议室开产品评审会。", "draft": "另外记得把上周的压测报告一起带过去。", "must_contain": ["压测报告"], "must_not_contain": []}
+{"id": "x_neg_05", "lang": "zh", "replace_prev": false, "prev": "刚才把新版上传到 TestFlight 了。", "draft": "等一下审核通过后我通知大家更新。", "must_contain": ["审核通过"], "must_not_contain": []}
+{"id": "x_neg_06", "lang": "zh", "replace_prev": false, "prev": "这个方案我觉得整体架构很干净。", "draft": "不是说完全没有优化空间，但已经够用了。", "must_contain": ["优化空间"], "must_not_contain": []}
+{"id": "x_neg_07", "lang": "mixed", "replace_prev": false, "prev": "刚才在 Modal 上跑完了 LoRA 训练。", "draft": "跑完之后容器已经自动停机了，不会继续计费。", "must_contain": ["停机"], "must_not_contain": []}
+{"id": "x_neg_08", "lang": "mixed", "replace_prev": false, "prev": "先把 CoreML 模型的内存预算控制在 10 MB 以内。", "draft": "然后真机上再跑一遍 Jetsam 压测看看。", "must_contain": ["Jetsam"], "must_not_contain": []}

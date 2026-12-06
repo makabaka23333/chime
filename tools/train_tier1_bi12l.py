@@ -37,7 +37,18 @@ from distill_v15_cached import (  # noqa: E402
     evaluate_probes,
     evaluate_val_nll,
 )
-from train_tier2_bi12l import fake_quant_mlx_affine  # noqa: E402
+def fake_quant_mlx_affine(w: torch.Tensor, bits: int = 3, group_size: int = 64) -> torch.Tensor:
+    """Exact mirror of MLX group-wise affine quantization with Straight-Through Estimator."""
+    orig_shape = w.shape
+    w_f = w.float()
+    w_g = w_f.reshape(-1, group_size)
+    w_min = w_g.amin(dim=-1, keepdim=True)
+    w_max = w_g.amax(dim=-1, keepdim=True)
+    qmax = float((1 << bits) - 1)
+    scale = (w_max - w_min).clamp_min(1e-6) / qmax
+    q = torch.round((w_g - w_min) / scale).clamp(0.0, qmax)
+    w_dq = (q * scale + w_min).reshape(orig_shape).to(w.dtype)
+    return w + (w_dq - w).detach()
 
 
 class QatTier1Layer(nn.Module):

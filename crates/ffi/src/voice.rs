@@ -248,8 +248,30 @@ struct InProcessVoiceResult {
     error: Option<String>,
 }
 
+static LAST_INPROCESS_ERROR: Mutex<Option<String>> = Mutex::new(None);
+
+fn set_last_inprocess_error(msg: Option<String>) {
+    let mut guard = LAST_INPROCESS_ERROR
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    *guard = msg;
+}
+
+/// Returns the most recent error message from [`chime_voice_inprocess_create`] as a newly
+/// allocated UTF-8 C string (free with [`crate::chime_string_free`]), or null if none.
+#[unsafe(no_mangle)]
+pub extern "C" fn chime_voice_inprocess_last_error() -> *mut c_char {
+    let guard = LAST_INPROCESS_ERROR
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    match guard.as_deref() {
+        Some(msg) if !msg.is_empty() => to_c_string(msg),
+        _ => std::ptr::null_mut(),
+    }
+}
+
 /// Loads `Qwen3-ASR-0.6B` in-process from `model_dir` (no `fork/exec`). Returns null if loading
-/// fails.
+/// fails (call [`chime_voice_inprocess_last_error`] for the exact diagnostic string).
 ///
 /// # Safety
 ///
@@ -260,17 +282,24 @@ pub unsafe extern "C" fn chime_voice_inprocess_create(
 ) -> *mut ChimeInProcessVoiceHandle {
     // SAFETY: Caller contract.
     let Some(dir) = (unsafe { opt_str(model_dir) }) else {
+        set_last_inprocess_error(Some("model_dir is null or invalid UTF-8".into()));
         return std::ptr::null_mut();
     };
     match Qwen3AsrEngine::load_from_dir(PathBuf::from(dir).as_path()) {
         Ok(engine) => {
-            engine.warmup();
+            if !INPROCESS_CPU_MODE.load(std::sync::atomic::Ordering::Relaxed) {
+                engine.warmup();
+            }
+            set_last_inprocess_error(None);
             Box::into_raw(Box::new(ChimeInProcessVoiceHandle {
                 engine: Mutex::new(engine),
                 pcm_buffer: Mutex::new(Vec::with_capacity(SAMPLE_RATE * 10)),
             }))
         }
-        Err(_) => std::ptr::null_mut(),
+        Err(e) => {
+            set_last_inprocess_error(Some(e.to_string()));
+            std::ptr::null_mut()
+        }
     }
 }
 
@@ -367,12 +396,23 @@ pub unsafe extern "C" fn chime_voice_inprocess_flush(
     let t0 = Instant::now();
     let eng = h.engine.lock().unwrap_or_else(PoisonError::into_inner);
     let res = match eng.transcribe(&pcm, &prompt, 384) {
-        Ok(raw) => InProcessVoiceResult {
-            text: chime_voice::deliver_single_utterance(&eng, &raw, &prompt, style),
-            elapsed_ms: u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX),
-            audio_ms,
-            error: None,
-        },
+        Ok(raw) => {
+            // In iOS background CPU mode (`USE_CPU_MODE == true`), skip the slow second
+            // autoregressive LLM `deliver_text` pass on CPU and apply `< 1 ms` deterministic
+            // filler/punctuation cleanup instead (cuts background latency 2.5-3x and prevents iOS
+            // background watchdog stalls).
+            let text = if INPROCESS_CPU_MODE.load(std::sync::atomic::Ordering::Relaxed) {
+                chime_voice::clean_transcript_with_style(&raw, style)
+            } else {
+                chime_voice::deliver_single_utterance(&eng, &raw, &prompt, style)
+            };
+            InProcessVoiceResult {
+                text,
+                elapsed_ms: u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX),
+                audio_ms,
+                error: None,
+            }
+        }
         Err(e) => InProcessVoiceResult {
             text: String::new(),
             elapsed_ms: u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX),
@@ -383,6 +423,9 @@ pub unsafe extern "C" fn chime_voice_inprocess_flush(
     to_c_string(&serde_json::to_string(&res).unwrap_or_else(|_| "{}".into()))
 }
 
+static INPROCESS_CPU_MODE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 /// Switches the MLX default compute device between Apple Accelerate CPU (`use_cpu = true`,
 /// legally permitted while an iOS app runs in background audio mode!) and Metal GPU
 /// (`use_cpu = false`, optimal for foreground dictation).
@@ -392,6 +435,7 @@ pub unsafe extern "C" fn chime_voice_inprocess_flush(
 /// Must not race with an in-flight `chime_voice_inprocess_flush` call on another thread.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn chime_voice_inprocess_set_cpu_mode(use_cpu: bool) -> bool {
+    INPROCESS_CPU_MODE.store(use_cpu, std::sync::atomic::Ordering::Relaxed);
     let dev = if use_cpu {
         mlx_rs::Device::cpu()
     } else {

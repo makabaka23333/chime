@@ -1,0 +1,60 @@
+{"id":"si_rw_01","lang":"zh","cat":"explicit_zh","expected":"REWRITE","selected":"这个方案实现起来比较复杂，我们可能需要两周时间才能做完。","spoken":"帮我润色得更专业一点"}
+{"id":"si_rw_02","lang":"zh","cat":"implicit_tone_zh","expected":"REWRITE","selected":"你这个接口设计得完全不合理，根本没法对接，赶紧改掉。","spoken":"语气太硬了，委婉一点"}
+{"id":"si_rw_03","lang":"zh","cat":"implicit_concise_zh","expected":"REWRITE","selected":"我觉得今天下午的会议其实可以不用大家都参加，因为很多议题只跟前端和客户端有关，后端同事可以先继续做手头的任务，等明天早上同步结论就行了。","spoken":"太啰嗦了，精简成一句话"}
+{"id":"si_rw_04","lang":"zh","cat":"implicit_audience_zh","expected":"REWRITE","selected":"通过引入 System-Prompt KV Prefix Cache，我们在 4-bit MLX Metal 上把首 token 延迟从 96.9ms 降到了 23.3ms。","spoken":"用非技术人员能听懂的话说"}
+{"id":"si_rw_05","lang":"zh","cat":"implicit_translate_zh","expected":"REWRITE","selected":"非常感谢您抽出宝贵时间审阅我们的架构方案，附件是更新后的时间表。","spoken":"翻成英文发给老外看"}
+{"id":"si_rw_06","lang":"zh","cat":"colloquial_edit_zh","expected":"REWRITE","selected":"我们计划在下周二下午三点召开项目启动会，地点在四楼会议室。","spoken":"把时间改成周四上午十点"}
+{"id":"si_rw_07","lang":"zh","cat":"colloquial_format_zh","expected":"REWRITE","selected":"第一要确保离线模型不联网，第二要控制内存占用在 1GB 以内，第三要支持中英文无缝切换。","spoken":"整理成三个要点"}
+{"id":"si_rw_08","lang":"zh","cat":"implicit_expand_zh","expected":"REWRITE","selected":"明天请假一天，家里有点事。","spoken":"写得正式客气一点，发邮件用"}
+{"id":"si_rw_09","lang":"zh","cat":"short_tag_zh","expected":"REWRITE","selected":"Sorry I can't make it to the dinner tonight, I have to finish a deadline.","spoken":"中文"}
+{"id":"si_rw_10","lang":"zh","cat":"colloquial_fix_zh","expected":"REWRITE","selected":"我昨天去了公司里头然后发现服务器已经挂掉了很久了但是没人发现。","spoken":"顺一下语病，加上标点"}
+{"id":"si_rw_11","lang":"zh","cat":"colloquial_slack_zh","expected":"REWRITE","selected":"敬启者：兹通知贵司关于服务器维护事宜将于本周五晚间进行，敬请配合。","spoken":"太官方了，改成平时群里聊天的语气"}
+{"id":"si_rw_12","lang":"zh","cat":"colloquial_add_zh","expected":"REWRITE","selected":"PR 已经合进 main 了，CI 全绿。","spoken":"末尾加一句提醒大家拉一下最新代码"}
+{"id":"si_rw_13","lang":"zh","cat":"colloquial_neg_zh","expected":"REWRITE","selected":"我觉得这个功能非常好，完全可以今天就上线。","spoken":"改成稍微保守一点的说法，说还需要再测两天"}
+{"id":"si_rw_14","lang":"zh","cat":"mixed_cmd_zh","expected":"REWRITE","selected":"We reduced memory usage by 950 MB by sharing the resident worker over a Unix socket.","spoken":"改成中文的 release note 风格"}
+{"id":"si_rw_15","lang":"zh","cat":"colloquial_shorten_zh","expected":"REWRITE","selected":"由于最近云端 GPU 排队时间比较长，我们决定把一部分小模型训练迁移到本地 Apple Silicon 上运行，这样可以显著降低等待时间和成本。","spoken":"太长了，压缩一半"}
+{"id":"si_rw_16","lang":"en","cat":"explicit_en","expected":"REWRITE","selected":"we fixed the bug in the login flow and now it dont crash anymore.","spoken":"Fix the grammar and make it sound professional."}
+{"id":"si_rw_17","lang":"en","cat":"implicit_concise_en","expected":"REWRITE","selected":"I just wanted to reach out and follow up to see if you happened to have any chance to look over the document that I sent over earlier this week.","spoken":"Way too wordy, tighten it up."}
+{"id":"si_rw_18","lang":"en","cat":"implicit_tone_en","expected":"REWRITE","selected":"This code is completely broken and you clearly didn't test it before opening the PR.","spoken":"Sounds too harsh, soften the tone."}
+{"id":"si_rw_19","lang":"en","cat":"short_tag_en","expected":"REWRITE","selected":"我们下周发布 v0.29，重点优化语音识别延迟。","spoken":"English please."}
+{"id":"si_rw_20","lang":"en","cat":"short_tag_en","expected":"REWRITE","selected":"The latency improved by 4x after adding prefix caching, memory dropped by 950 MB, and accuracy reached 95%.","spoken":"Bullet points."}
+{"id":"si_rw_21","lang":"en","cat":"short_adj_en","expected":"REWRITE","selected":"Dear Team, I am writing to formally inform you that the sprint review has been rescheduled.","spoken":"More casual."}
+{"id":"si_rw_22","lang":"en","cat":"short_adj_en","expected":"REWRITE","selected":"I think maybe we could possibly try to look into caching if we have time.","spoken":"More confident and direct."}
+{"id":"si_rw_23","lang":"en","cat":"colloquial_edit_en","expected":"REWRITE","selected":"Let's meet on Tuesday at 3 p.m. in Room 204.","spoken":"Change Tuesday to Thursday."}
+{"id":"si_rw_24","lang":"en","cat":"colloquial_edit_en","expected":"REWRITE","selected":"Hi John, thanks for sending the slides over.","spoken":"Replace John with Sarah and add a question about next steps."}
+{"id":"si_rw_25","lang":"en","cat":"colloquial_format_en","expected":"REWRITE","selected":"App crashes when pressing Fn key twice quickly on macOS 15.2 with external monitor attached.","spoken":"Turn this into a structured GitHub bug report."}
+{"id":"si_rw_26","lang":"mixed","cat":"mixed_implicit","expected":"REWRITE","selected":"这个 PR 的 diff 太大了，review 起来很费劲，最好拆成三个小 PR。","spoken":"礼貌一点，发给开源 contributor"}
+{"id":"si_rw_27","lang":"mixed","cat":"mixed_implicit","expected":"REWRITE","selected":"Hey team, quick update on the Q4 roadmap and hiring plan.","spoken":"能不能语气更热情一点"}
+{"id":"si_rw_28","lang":"mixed","cat":"mixed_cmd","expected":"REWRITE","selected":"def calc(x): return x*2","spoken":"加上 docstring 和类型标注"}
+{"id":"si_rw_29","lang":"en","cat":"implicit_polite_en","expected":"REWRITE","selected":"Send me the logs ASAP.","spoken":"Could you make that a bit friendlier?"}
+{"id":"si_rw_30","lang":"zh","cat":"colloquial_title_zh","expected":"REWRITE","selected":"本文介绍了如何在 Apple Silicon 上利用统一内存与 4-bit 量化实现低于 25 毫秒的离线语音自纠错引擎。","spoken":"起一个吸引人的标题"}
+{"id":"si_rp_01","lang":"zh","cat":"direct_replace_zh","expected":"REPLACE","selected":"明天下午三点开会。","spoken":"后天上午十点在三楼会议室开会。"}
+{"id":"si_rp_02","lang":"zh","cat":"typo_replace_zh","expected":"REPLACE","selected":"机器学习","spoken":"深度学习"}
+{"id":"si_rp_03","lang":"zh","cat":"trigger_bangwo_zh","expected":"REPLACE","selected":"旧的待办事项","spoken":"请帮我确认一下明天的机票是不是已经出票了。"}
+{"id":"si_rp_04","lang":"zh","cat":"trigger_ba_zh","expected":"REPLACE","selected":"这里写个备注","spoken":"把服务器日志先下载到本地备份一份。"}
+{"id":"si_rp_05","lang":"zh","cat":"trigger_gaicheng_zh","expected":"REPLACE","selected":"待定方案","spoken":"如果改成异步队列的话，峰值延迟会稳定很多。"}
+{"id":"si_rp_06","lang":"zh","cat":"trigger_fanyi_zh","expected":"REPLACE","selected":"产品简介","spoken":"这款应用主打离线语音听写和实时翻译功能。"}
+{"id":"si_rp_07","lang":"zh","cat":"trigger_yong_zh","expected":"REPLACE","selected":"技术栈","spoken":"我们用 Rust 写核心引擎，Swift 写原生界面。"}
+{"id":"si_rp_08","lang":"zh","cat":"trigger_zongjie_zh","expected":"REPLACE","selected":"会议纪要占位符","spoken":"总结一下今天主要讨论了三个问题，分别是内存、延迟和隐私。"}
+{"id":"si_rp_09","lang":"zh","cat":"trigger_zhengli_zh","expected":"REPLACE","selected":"工作计划","spoken":"下午我先整理一下用户的反馈，晚上再修 bug。"}
+{"id":"si_rp_10","lang":"zh","cat":"normal_sentence_zh","expected":"REPLACE","selected":"天气真好","spoken":"今天晚上我想去吃火锅，你要不要一起？"}
+{"id":"si_rp_11","lang":"zh","cat":"normal_sentence_zh","expected":"REPLACE","selected":"第一版草稿","spoken":"我觉得这个设计已经非常清晰了，可以直接开始写代码。"}
+{"id":"si_rp_12","lang":"zh","cat":"code_token_replace","expected":"REPLACE","selected":"v0.27.0","spoken":"v0.28.1"}
+{"id":"si_rp_13","lang":"zh","cat":"name_replace","expected":"REPLACE","selected":"张三","spoken":"李四"}
+{"id":"si_rp_14","lang":"zh","cat":"trigger_bu_zh","expected":"REPLACE","selected":"这个接口太慢了","spoken":"不要再用旧的缓存逻辑了，我们直接上新架构。"}
+{"id":"si_rp_15","lang":"zh","cat":"trigger_qing_zh","expected":"REPLACE","selected":"占位文案","spoken":"请各位同事在周五下班前完成季度绩效自评。"}
+{"id":"si_rp_16","lang":"en","cat":"direct_replace_en","expected":"REPLACE","selected":"We should meet on Monday.","spoken":"Let's push the kickoff meeting to next Wednesday afternoon."}
+{"id":"si_rp_17","lang":"en","cat":"trigger_make_en","expected":"REPLACE","selected":"TODO: add checklist","spoken":"Make sure all unit tests pass before merging to main."}
+{"id":"si_rp_18","lang":"en","cat":"trigger_fix_en","expected":"REPLACE","selected":"placeholder note","spoken":"Fix the flaky integration test in CI before cutting the release."}
+{"id":"si_rp_19","lang":"en","cat":"trigger_change_en","expected":"REPLACE","selected":"old comment","spoken":"Change management is critical when rolling out a new database schema."}
+{"id":"si_rp_20","lang":"en","cat":"trigger_translate_en","expected":"REPLACE","selected":"feature summary","spoken":"Translation latency on Apple Silicon is now under 200 milliseconds."}
+{"id":"si_rp_21","lang":"en","cat":"trigger_rewrite_en","expected":"REPLACE","selected":"architecture note","spoken":"Rewriting the parser in Rust cut our memory footprint in half."}
+{"id":"si_rp_22","lang":"en","cat":"trigger_summarize_en","expected":"REPLACE","selected":"intro draft","spoken":"Summarizing user feedback every Friday keeps the roadmap grounded."}
+{"id":"si_rp_23","lang":"en","cat":"trigger_turn_en","expected":"REPLACE","selected":"directions","spoken":"Turn left at the second traffic light and the cafe is on your right."}
+{"id":"si_rp_24","lang":"en","cat":"trigger_shorten_en","expected":"REPLACE","selected":"perf goal","spoken":"Shortening the cold start time to under one second is our top priority."}
+{"id":"si_rp_25","lang":"en","cat":"short_replace_en","expected":"REPLACE","selected":"Alice","spoken":"Bob"}
+{"id":"si_rp_26","lang":"en","cat":"normal_email_en","expected":"REPLACE","selected":"draft reply","spoken":"Thanks for the quick turnaround, I'll review the changes tonight."}
+{"id":"si_rp_27","lang":"en","cat":"trigger_polish_en","expected":"REPLACE","selected":"milestone 2","spoken":"Polish the onboarding screen and add dark mode icons before launch."}
+{"id":"si_rp_28","lang":"mixed","cat":"mixed_replace","expected":"REPLACE","selected":"old task","spoken":"先把 Modal 上的 GPU 任务停掉，然后本地跑一下 release gate。"}
+{"id":"si_rp_29","lang":"mixed","cat":"trigger_add_en","expected":"REPLACE","selected":"next step","spoken":"Add a retry mechanism with exponential backoff to the webhook handler."}
+{"id":"si_rp_30","lang":"en","cat":"trigger_explain_en","expected":"REPLACE","selected":"section 1","spoken":"Explaining the trade-offs clearly helps the whole team align faster."}

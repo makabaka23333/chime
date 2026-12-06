@@ -32,7 +32,8 @@ public final class MicroModelStore: NSObject, ObservableObject {
     public nonisolated static let modelChangedNotificationName = "group.app.tyrchen.chime.microModelChanged"
     public nonisolated static let compiledModelFilename = "ChimeIOS4L.mlmodelc"
     public nonisolated static let vocabFilename = "vocab.json"
-    public nonisolated static let defaultEstimatedPackBytes: Int64 = 9_500_000
+    public nonisolated static let defaultEstimatedPackBytes: Int64 = 6_200_000
+    private nonisolated static let optOutDefaultsKey = "chime.ios.microModelUserOptedOut.v1"
 
     public enum State: Equatable, Sendable {
         case notInstalled
@@ -53,6 +54,18 @@ public final class MicroModelStore: NSObject, ObservableObject {
     private var downloadTask: URLSessionDownloadTask?
     private var expectedSHA256: String = ""
     private var expectedVersion: String = ""
+    private var lastAutoCheckAt: Date?
+
+    /// Remember when the user explicitly tapped "移除超轻神经模型" so launch-time auto-download
+    /// respects their choice until they manually re-enable it.
+    public var userOptedOut: Bool {
+        get { ChimeAppGroup.sharedDefaults.bool(forKey: Self.optOutDefaultsKey) }
+        set {
+            let defaults = ChimeAppGroup.sharedDefaults
+            defaults.set(newValue, forKey: Self.optOutDefaultsKey)
+            defaults.synchronize()
+        }
+    }
 
     public override init() {
         super.init()
@@ -147,11 +160,63 @@ public final class MicroModelStore: NSObject, ObservableObject {
         }
     }
 
+    /// Automatically checks `releases-manifest.json` on app launch / foreground and downloads
+    /// (or silently upgrades) the lightweight `~6 MB` ANE micro-SNLM pack unless the user
+    /// explicitly removed it.
+    public func autoCheckAndInstallIfNeeded(force: Bool = false) async {
+        guard isSupportedOnCurrentOS else { return }
+        guard !userOptedOut else { return }
+        switch state {
+        case .checkingManifest, .downloading, .verifyingSHA256, .extracting:
+            return
+        default:
+            break
+        }
+        if !force,
+           let lastCheck = lastAutoCheckAt,
+           Date().timeIntervalSince(lastCheck) < 1800,
+           isModelInstalled
+        {
+            return
+        }
+
+        await fetchManifest()
+        guard let manifest,
+              let urlStr = manifest.microPackURL,
+              let url = URL(string: urlStr),
+              let sha = manifest.microPackSHA256,
+              !sha.isEmpty
+        else {
+            return
+        }
+        lastAutoCheckAt = Date()
+
+        let remoteVersion = manifest.microModelVersion ?? manifest.version
+        let needsInstallOrUpdate: Bool
+        switch state {
+        case .installed(let installedVersion, _):
+            needsInstallOrUpdate = installedVersion != remoteVersion
+        case .notInstalled, .failed:
+            needsInstallOrUpdate = true
+        default:
+            needsInstallOrUpdate = false
+        }
+
+        guard needsInstallOrUpdate else { return }
+        startDownload(
+            from: url,
+            expectedSHA256: sha,
+            version: remoteVersion,
+            expectedBytes: manifest.microPackBytes ?? Self.defaultEstimatedPackBytes
+        )
+    }
+
     public func startDownload() async {
         guard isSupportedOnCurrentOS else {
             state = .failed("端侧 CoreML ANE 重排需要 iOS 18 或更高版本。")
             return
         }
+        userOptedOut = false
         if manifest == nil {
             await fetchManifest()
         }
@@ -211,7 +276,9 @@ public final class MicroModelStore: NSObject, ObservableObject {
 
     /// 1-click deletion: removes `group.app.tyrchen.chime/models/micro_snlm/` completely (`0 bytes`)
     /// and notifies `ChimeKeyboard.appex` via Darwin notification to release resident references.
+    /// Marks `userOptedOut = true` so launch-time auto-download does not re-download behind the user's back.
     public func deleteInstalledModel() {
+        userOptedOut = true
         cancelDownload()
         let fm = FileManager.default
         if let targetDir = Self.microModelDirectory() {

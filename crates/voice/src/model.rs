@@ -154,6 +154,12 @@ struct LoraAdapterConfig {
     scale: Option<f32>,
     alpha: Option<f32>,
     rank: Option<usize>,
+    /// Expected base-pack quantization signature (e.g. `"a4e6d3-g64"`). When present, the adapter
+    /// is skipped on any base pack whose quantization parity differs so a `LoRA` trained for one
+    /// checkpoint (`Pro S2.2 3-bit`) can never corrupt another (`Stock 1.7B 4-bit 151K`).
+    quant_parity: Option<String>,
+    /// Optional expected vocabulary size of the target base pack.
+    vocab_size: Option<usize>,
 }
 
 /// Linear projection backed by shared [`chime_mlx::Linear`] plus optional bias and static FP16
@@ -223,7 +229,11 @@ type LoraOverlayMap = HashMap<String, Vec<LoraOverlay>>;
 /// sorted `dir/adapters/*.safetensors`, e.g. accent packs, domain packs, and personal on-device
 /// MLX `LoRA`) without modifying the base quantized `model.safetensors`.
 #[allow(clippy::too_many_lines)]
-fn load_lora_overlays(dir: &Path) -> Result<(LoraOverlayMap, Vec<String>), VoiceError> {
+fn load_lora_overlays(
+    dir: &Path,
+    base_quant_parity: &str,
+    base_vocab_size: usize,
+) -> Result<(LoraOverlayMap, Vec<String>), VoiceError> {
     let mut adapter_files: Vec<std::path::PathBuf> = Vec::new();
     let single = dir.join("lora.safetensors");
     if single.is_file() {
@@ -263,6 +273,17 @@ fn load_lora_overlays(dir: &Path) -> Result<(LoraOverlayMap, Vec<String>), Voice
         } else {
             LoraAdapterConfig::default()
         };
+        if let Some(ref expected_qp) = cfg.quant_parity
+            && !expected_qp.trim().is_empty()
+            && !expected_qp.trim().eq_ignore_ascii_case(base_quant_parity)
+        {
+            continue;
+        }
+        if let Some(expected_vocab) = cfg.vocab_size
+            && expected_vocab != base_vocab_size
+        {
+            continue;
+        }
 
         let tensors = Array::load_safetensors(&path)
             .map_err(|e| VoiceError::Mlx(format!("failed loading LoRA {}: {e}", path.display())))?;
@@ -477,6 +498,12 @@ pub struct Qwen3AsrEngine {
     eagle: Option<EagleDraftHead>,
     active_lora_count: usize,
     model_version: String,
+    /// `(language_id, en_id, zh_id)` triple for rewriting Pass 1 `language English` ->
+    /// `language Chinese`. Empirically verified on Stock `Qwen3-ASR-1.7B`: `language Chinese`
+    /// transcribes pure English bit-identically (`6/6`) AND preserves Chinese+English
+    /// code-switching faithfully, whereas `language English` translates Chinese prefixes into
+    /// English (flight-recorder #848) while `language None` (silence) remains untouched.
+    asr_en_to_zh_lang_ids: Option<(i32, i32, i32)>,
 }
 
 impl Qwen3AsrEngine {
@@ -488,6 +515,7 @@ impl Qwen3AsrEngine {
     #[allow(clippy::too_many_lines)]
     pub fn load_from_dir(dir: &Path) -> Result<Self, VoiceError> {
         configure_metallib(dir);
+        let _ = mlx_rs::memory::set_cache_limit(128 * 1024 * 1024);
 
         let cfg_path = dir.join("voice_config.json");
         let cfg_raw = fs::read_to_string(&cfg_path).map_err(|e| {
@@ -509,14 +537,15 @@ impl Qwen3AsrEngine {
 
         let mut raw = Array::load_safetensors(&st_path)
             .map_err(|e| VoiceError::Mlx(format!("MLX load_safetensors failed: {e}")))?;
-        let (mut lora_map, lora_names) = load_lora_overlays(dir)?;
-        let active_lora_count = lora_names.len();
-        let model_version = resolve_model_version(dir, &lora_names);
-
         let gs = cfg.quantization.group_size;
         let abits = cfg.quantization.audio_bits;
         let ebits = cfg.quantization.embed_bits;
         let dbits = cfg.quantization.decoder_bits;
+        let base_quant_parity = format!("a{abits}e{ebits}d{dbits}-g{gs}");
+        let (mut lora_map, lora_names) =
+            load_lora_overlays(dir, &base_quant_parity, cfg.text.vocab_size)?;
+        let active_lora_count = lora_names.len();
+        let model_version = resolve_model_version(dir, &lora_names);
 
         let conv_w = [
             take_tensor(&mut raw, "audio_tower.conv2d1.weight")?,
@@ -646,6 +675,15 @@ impl Qwen3AsrEngine {
 
         let eagle = load_optional_eagle_draft(dir, &cfg)?;
 
+        let asr_en_to_zh_lang_ids = match (
+            tokenizer.encode_plain("language").as_slice(),
+            tokenizer.encode_plain(" English").as_slice(),
+            tokenizer.encode_plain(" Chinese").as_slice(),
+        ) {
+            ([lang_id], [en_id], [zh_id]) => Some((*lang_id, *en_id, *zh_id)),
+            _ => None,
+        };
+
         Ok(Self {
             cfg,
             mel,
@@ -665,6 +703,7 @@ impl Qwen3AsrEngine {
             eagle,
             active_lora_count,
             model_version,
+            asr_en_to_zh_lang_ids,
         })
     }
 
@@ -1362,6 +1401,7 @@ impl Qwen3AsrEngine {
         Ok((ids, hit_loop))
     }
 
+    #[allow(clippy::too_many_lines)]
     fn decode_greedy_from_embeds_inner(
         &self,
         x: &Array,
@@ -1447,6 +1487,16 @@ impl Qwen3AsrEngine {
         for step in 0..remaining_steps {
             if cancel.is_some_and(PreviewCancel::is_cancelled) {
                 return Ok((Vec::new(), false, true));
+            }
+            // Intercept Token 1 (`language <Lang>`) BEFORE enqueuing Token 2 so `language English`
+            // is normalized to bilingual `language Chinese` with zero KV-cache rewind while
+            // preserving `language None` (silence detection) 100% untouched.
+            if out_ids.len() == 1
+                && let Some((lang_id, en_id, zh_id)) = self.asr_en_to_zh_lang_ids
+                && out_ids[0] == lang_id
+                && cur_tok.item_cast::<i32>() == en_id
+            {
+                cur_tok = Array::from_int(zh_id);
             }
             let next_tok = if step + 1 < remaining_steps {
                 let id_arr = cur_tok
@@ -1598,7 +1648,7 @@ impl Qwen3AsrEngine {
             let mut matched_all = true;
             let mut accepted = 0usize;
             for (j, &expected_tok) in spec_draft.iter().enumerate() {
-                let cand = preds[j];
+                let cand = normalize_asr_lang_token(self.asr_en_to_zh_lang_ids, out_ids, preds[j]);
                 if self.cfg.eos_token_ids.contains(&cand) {
                     return Ok(SpecVerifyOutcome::stopped(next_tok, false));
                 }
@@ -1626,7 +1676,11 @@ impl Qwen3AsrEngine {
                 #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
                 let valid_offset = base_offset + (spec_draft.len() as i32) + 1;
                 rewind_kv_caches(caches, offset, valid_offset);
-                next_tok = preds[spec_draft.len()];
+                next_tok = normalize_asr_lang_token(
+                    self.asr_en_to_zh_lang_ids,
+                    out_ids,
+                    preds[spec_draft.len()],
+                );
             }
 
             drafter.on_verify_result(
@@ -2363,6 +2417,23 @@ impl SpeculativeDrafter for EagleVoiceDrafter<'_> {
     }
 }
 
+/// Normalizes Qwen3-ASR's Token-1 language tag (`language English` -> `language Chinese`) while
+/// keeping `language None` (silence) and every post-header token 100% untouched.
+const fn normalize_asr_lang_token(
+    lang_ids: Option<(i32, i32, i32)>,
+    out_ids: &[i32],
+    tok: i32,
+) -> i32 {
+    if let Some((lang_id, en_id, zh_id)) = lang_ids
+        && out_ids.len() == 1
+        && out_ids[0] == lang_id
+        && tok == en_id
+    {
+        return zh_id;
+    }
+    tok
+}
+
 /// Warp-aligned speculative verification window (`1` anchor token + up to `7` draft tokens =
 /// `L = 8`), matching Apple Silicon MLX's fast `M <= 8` `qmv` matrix-vector kernel for both
 /// 4-bit decoder layers and the 8-bit `120k` `lm_head`.
@@ -2662,5 +2733,23 @@ mod tests {
             .propose(&[100, 101, 102, 999], 104, 7)
             .unwrap_or_default();
         assert_eq!(p2, vec![105, 106, 107, 108, 109, 110, 111]);
+    }
+
+    #[test]
+    fn test_normalize_asr_lang_token_prevents_en_translation_flip_while_preserving_silence() {
+        let ids = Some((11425, 6321, 8384));
+        // Token 1 after `language`: ` English` -> ` Chinese`
+        assert_eq!(normalize_asr_lang_token(ids, &[11425], 6321), 8384);
+        // Token 1 after `language`: ` None` (silence) stays untouched!
+        assert_eq!(normalize_asr_lang_token(ids, &[11425], 2232), 2232);
+        // Token 1 after `language`: ` Chinese` stays untouched!
+        assert_eq!(normalize_asr_lang_token(ids, &[11425], 8384), 8384);
+        // Later body tokens (e.g. literal word " English" inside transcript) stay untouched!
+        assert_eq!(
+            normalize_asr_lang_token(ids, &[11425, 8384, 123_455], 6321),
+            6321
+        );
+        // Pass 2 `[APPEND]` / `[REWRITE]` outputs never start with `language` -> untouched!
+        assert_eq!(normalize_asr_lang_token(ids, &[999], 6321), 6321);
     }
 }

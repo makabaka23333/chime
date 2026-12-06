@@ -468,6 +468,10 @@ fn gate5_edit_tagger_blood_test() {
             EditTagDecision::Append(s) => format!("[APPEND] {s}"),
             EditTagDecision::AbortNoop => "[NOOP]".to_string(),
             EditTagDecision::RewritePrev => "[REWRITE_PREV]".to_string(),
+            EditTagDecision::SemanticRepair {
+                fast_fallback,
+                score_milli,
+            } => format!("[SEMANTIC_REPAIR p={score_milli}m] {fast_fallback}"),
         };
         println!("[EDIT_TAG {name:15}] {ms:5.1}ms | {label}");
 
@@ -636,5 +640,494 @@ fn gate5_vad_and_lora_live_wav_bench() {
             exact_matches,
             tail_wavs.len(),
         );
+    }
+}
+
+/// DES-372 Apple Silicon Metal Gate-5 end-to-end evaluation on the frozen 100-case multilingual
+/// spoken self-repair benchmark (`benchmarks/voice_self_repair_eval_100.jsonl`).
+#[test]
+#[ignore = "requires local edit_tagger v8 and Qwen3-1.7B-4bit rewrite weights"]
+#[allow(
+    clippy::similar_names,
+    clippy::cast_precision_loss,
+    clippy::too_many_lines
+)]
+fn des372_dual_channel_self_repair_gate5() {
+    use chime_voice::{BidirEditTagger, EditTagDecision};
+
+    #[derive(serde::Deserialize)]
+    struct EvalRow {
+        id: String,
+        lang: String,
+        need_repair: bool,
+        draft: String,
+        expected: String,
+        must_contain: Vec<String>,
+        must_not_contain: Vec<String>,
+    }
+
+    let tagger_dir = std::env::var("CHIME_VOICE_EDIT_TAGGER_DIR").unwrap_or_else(|_| {
+        format!(
+            "{}/Library/Application Support/Chime/voice-models/edit_tagger",
+            std::env::var("HOME").unwrap_or_default()
+        )
+    });
+    let rewrite_dir = std::env::var("CHIME_REWRITE_MODEL_DIR").unwrap_or_else(|_| {
+        format!(
+            "{}/Library/Application Support/Chime/rewrite-models/qwen3-1.7b-instruct-4bit-g64",
+            std::env::var("HOME").unwrap_or_default()
+        )
+    });
+    let eval_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../benchmarks/voice_self_repair_eval_100.jsonl");
+    let rows: Vec<EvalRow> = std::fs::read_to_string(&eval_path)
+        .expect("read voice_self_repair_eval_100.jsonl")
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).expect("parse eval row"))
+        .collect();
+
+    let tagger = BidirEditTagger::load_from_dir(Path::new(&tagger_dir)).expect("load edit_tagger");
+    let rewriter =
+        chime_rewrite::Qwen3RewriteModel::load(Path::new(&rewrite_dir)).expect("load rewrite 1.7B");
+
+    let mut router_tp = 0usize;
+    let mut router_fn = 0usize;
+    let mut router_fp = 0usize;
+    let mut router_tn = 0usize;
+    let mut e2e_pos_ok = 0usize;
+    let mut e2e_pos_tot = 0usize;
+    let mut e2e_neg_ok = 0usize;
+    let mut e2e_neg_tot = 0usize;
+    let mut fast_ms = Vec::new();
+    let mut keep_ms = Vec::new();
+    let mut edit_ms = Vec::new();
+    let mut by_lang_ok: std::collections::BTreeMap<String, (usize, usize)> =
+        std::collections::BTreeMap::new();
+
+    for row in &rows {
+        let t0 = Instant::now();
+        let decision = tagger
+            .edit_draft(&row.draft, &[], false)
+            .expect("edit_draft");
+        let f_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        fast_ms.push(f_ms);
+
+        let (routed, final_out) = if rewriter.supports_self_repair_gate() {
+            let fast_out = match decision {
+                EditTagDecision::Append(s) => s,
+                EditTagDecision::AbortNoop | EditTagDecision::RewritePrev => row.draft.clone(),
+                EditTagDecision::SemanticRepair { fast_fallback, .. } => fast_fallback,
+            };
+            let t1 = Instant::now();
+            match rewriter.run_voice_self_repair_gate(&row.draft, None, &[]) {
+                Ok((
+                    chime_rewrite::VoiceRepairDecision::Edit(repaired)
+                    | chime_rewrite::VoiceRepairDecision::ReplacePrev(repaired),
+                    _ttft,
+                    _tot,
+                )) => {
+                    edit_ms.push(t1.elapsed().as_secs_f64() * 1000.0);
+                    (true, repaired)
+                }
+                Ok((chime_rewrite::VoiceRepairDecision::Cancel, _ttft, _tot)) => {
+                    keep_ms.push(t1.elapsed().as_secs_f64() * 1000.0);
+                    (true, String::new())
+                }
+                Ok((chime_rewrite::VoiceRepairDecision::Keep, _ttft, _tot)) => {
+                    keep_ms.push(t1.elapsed().as_secs_f64() * 1000.0);
+                    (false, fast_out)
+                }
+                Err(_) => (false, fast_out),
+            }
+        } else {
+            match decision {
+                EditTagDecision::SemanticRepair {
+                    fast_fallback,
+                    score_milli,
+                } => {
+                    let t1 = Instant::now();
+                    let mut sampling = chime_rewrite::SamplingConfig::greedy();
+                    sampling.max_tokens = Some(160);
+                    let out = match rewriter.generate_stream(
+                        &row.draft,
+                        chime_rewrite::VOICE_SELF_REPAIR_INSTRUCTION,
+                        &[],
+                        &sampling,
+                        |_| true,
+                    ) {
+                        Ok(r) => {
+                            keep_ms.push(r.ttft_ms as f64);
+                            chime_rewrite::strip_conversational_wrapper(&row.draft, &r.final_text)
+                        }
+                        Err(_) => fast_fallback,
+                    };
+                    edit_ms.push(t1.elapsed().as_secs_f64() * 1000.0);
+                    let _ = score_milli;
+                    (true, out)
+                }
+                EditTagDecision::Append(s) => (false, s),
+                EditTagDecision::AbortNoop => (false, String::new()),
+                EditTagDecision::RewritePrev => (false, row.draft.clone()),
+            }
+        };
+
+        if row.need_repair {
+            e2e_pos_tot += 1;
+            if routed {
+                router_tp += 1;
+            } else {
+                router_fn += 1;
+            }
+        } else {
+            e2e_neg_tot += 1;
+            if routed {
+                router_fp += 1;
+            } else {
+                router_tn += 1;
+            }
+        }
+
+        let lower = final_out.to_lowercase();
+        let ok_c = row
+            .must_contain
+            .iter()
+            .all(|k| lower.contains(&k.to_lowercase()));
+        let ok_nc = row
+            .must_not_contain
+            .iter()
+            .all(|k| !lower.contains(&k.to_lowercase()));
+        let ok = ok_c && ok_nc && !final_out.trim().is_empty();
+        if row.need_repair {
+            let entry = by_lang_ok.entry(row.lang.clone()).or_insert((0, 0));
+            entry.1 += 1;
+            if ok {
+                e2e_pos_ok += 1;
+                entry.0 += 1;
+            } else {
+                println!(
+                    "[MISS POS {:7} {} routed={}] draft={:?} -> out={:?} (exp={:?})",
+                    row.id, row.lang, routed, row.draft, final_out, row.expected
+                );
+            }
+        } else if ok {
+            e2e_neg_ok += 1;
+        } else {
+            println!(
+                "[MISS NEG {:7} {} routed={}] draft={:?} -> out={:?}",
+                row.id, row.lang, routed, row.draft, final_out
+            );
+        }
+    }
+
+    fast_ms.sort_by(f64::total_cmp);
+    keep_ms.sort_by(f64::total_cmp);
+    edit_ms.sort_by(f64::total_cmp);
+    let fast_p50 = fast_ms.get(fast_ms.len() / 2).copied().unwrap_or(0.0);
+    let keep_p50 = keep_ms.get(keep_ms.len() / 2).copied().unwrap_or(0.0);
+    let edit_p50 = edit_ms.get(edit_ms.len() / 2).copied().unwrap_or(0.0);
+    println!(
+        "\n=== DES-372 Apple Silicon Metal Gate-5 (100 blind cases, gate_mode={}) ===\nGate: \
+         recall={}/{} ({:.1}%), FPR={}/{} ({:.1}%)\nEnd-to-End: pos={}/{} ({:.1}%), neg={}/{} \
+         ({:.1}%), total={}/100 | by_lang={:?}\nLatency: v3_p50={:.1}ms, keep_1tok_p50={:.1}ms \
+         (n={}), edit_p50={:.1}ms (n={})",
+        rewriter.supports_self_repair_gate(),
+        router_tp,
+        router_tp + router_fn,
+        100.0 * router_tp as f64 / (router_tp + router_fn).max(1) as f64,
+        router_fp,
+        router_fp + router_tn,
+        100.0 * router_fp as f64 / (router_fp + router_tn).max(1) as f64,
+        e2e_pos_ok,
+        e2e_pos_tot,
+        100.0 * e2e_pos_ok as f64 / e2e_pos_tot.max(1) as f64,
+        e2e_neg_ok,
+        e2e_neg_tot,
+        100.0 * e2e_neg_ok as f64 / e2e_neg_tot.max(1) as f64,
+        e2e_pos_ok + e2e_neg_ok,
+        by_lang_ok,
+        fast_p50,
+        keep_p50,
+        keep_ms.len(),
+        edit_p50,
+        edit_ms.len(),
+    );
+
+    // Optional frozen 20-case cross-sentence (`[PREV]` + `[CURR]` -> `REPLACE:` vs `KEEP`) Gate-5.
+    let cross_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../benchmarks/voice_cross_sentence_eval_20.jsonl");
+    if rewriter.supports_self_repair_gate() && cross_path.is_file() {
+        #[derive(serde::Deserialize)]
+        struct CrossRow {
+            id: String,
+            lang: String,
+            replace_prev: bool,
+            prev: String,
+            draft: String,
+            must_contain: Vec<String>,
+            must_not_contain: Vec<String>,
+        }
+        let raw_x = std::fs::read_to_string(&cross_path).expect("read cross-sentence eval");
+        let xrows: Vec<CrossRow> = raw_x
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str(l).expect("parse cross row"))
+            .collect();
+        let (mut x_pos_ok, mut x_pos_tot, mut x_neg_ok, mut x_neg_tot) = (0, 0, 0, 0);
+        let mut x_keep_ms = Vec::new();
+        let mut x_rep_ms = Vec::new();
+        for xr in &xrows {
+            let t1 = Instant::now();
+            let (dec, _, _) = rewriter
+                .run_voice_self_repair_gate(&xr.draft, Some(&xr.prev), &[])
+                .expect("cross gate");
+            let dt = t1.elapsed().as_secs_f64() * 1000.0;
+            if xr.replace_prev {
+                x_pos_tot += 1;
+                if let chime_rewrite::VoiceRepairDecision::ReplacePrev(rep) = dec {
+                    x_rep_ms.push(dt);
+                    let low = rep.to_lowercase();
+                    let ok = xr
+                        .must_contain
+                        .iter()
+                        .all(|k| low.contains(&k.to_lowercase()))
+                        && xr
+                            .must_not_contain
+                            .iter()
+                            .all(|k| !low.contains(&k.to_lowercase()));
+                    if ok {
+                        x_pos_ok += 1;
+                    } else {
+                        println!(
+                            "[MISS CROSS POS {} {}] prev={:?} draft={:?} -> rep={:?}",
+                            xr.id, xr.lang, xr.prev, xr.draft, rep
+                        );
+                    }
+                } else {
+                    x_keep_ms.push(dt);
+                    println!(
+                        "[MISS CROSS POS {} {}] prev={:?} draft={:?} -> {:?}",
+                        xr.id, xr.lang, xr.prev, xr.draft, dec
+                    );
+                }
+            } else {
+                x_neg_tot += 1;
+                if matches!(dec, chime_rewrite::VoiceRepairDecision::Keep) {
+                    x_keep_ms.push(dt);
+                    x_neg_ok += 1;
+                } else {
+                    x_rep_ms.push(dt);
+                    println!(
+                        "[MISS CROSS NEG {} {}] prev={:?} draft={:?} -> {:?}",
+                        xr.id, xr.lang, xr.prev, xr.draft, dec
+                    );
+                }
+            }
+        }
+        x_keep_ms.sort_by(f64::total_cmp);
+        x_rep_ms.sort_by(f64::total_cmp);
+        println!(
+            "=== DES-372 Cross-Sentence Gate-5 (20 blind cases) ===\nReplacePrev: {}/{} ({:.1}%), \
+             KeepNeg: {}/{} ({:.1}%), total={}/20 | keep_p50={:.1}ms, replace_p50={:.1}ms",
+            x_pos_ok,
+            x_pos_tot,
+            100.0 * f64::from(x_pos_ok) / f64::from(x_pos_tot.max(1)),
+            x_neg_ok,
+            x_neg_tot,
+            100.0 * f64::from(x_neg_ok) / f64::from(x_neg_tot.max(1)),
+            x_pos_ok + x_neg_ok,
+            x_keep_ms.get(x_keep_ms.len() / 2).copied().unwrap_or(0.0),
+            x_rep_ms.get(x_rep_ms.len() / 2).copied().unwrap_or(0.0),
+        );
+    }
+
+    // Frozen 30-case ASR ITN + Long Multi-Sentence Preservation Gate-5
+    // (`benchmarks/voice_itn_and_multisent_eval_30.jsonl`).
+    let itn_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../benchmarks/voice_itn_and_multisent_eval_30.jsonl");
+    if rewriter.supports_self_repair_gate() && itn_path.is_file() {
+        #[derive(serde::Deserialize)]
+        struct ItnRow {
+            id: String,
+            cat: String,
+            need_edit: bool,
+            draft: String,
+            must_contain: Vec<String>,
+            must_not_contain: Vec<String>,
+        }
+        let raw_i = std::fs::read_to_string(&itn_path).expect("read itn/multisent eval");
+        let irows: Vec<ItnRow> = raw_i
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str(l).expect("parse itn row"))
+            .collect();
+        let (mut i_pos_ok, mut i_pos_tot, mut i_neg_ok, mut i_neg_tot) = (0, 0, 0, 0);
+        let mut i_keep_ms = Vec::new();
+        let mut i_edit_ms = Vec::new();
+        for ir in &irows {
+            let t1 = Instant::now();
+            let (dec, _, _) = rewriter
+                .run_voice_self_repair_gate(&ir.draft, None, &[])
+                .expect("itn gate");
+            let dt = t1.elapsed().as_secs_f64() * 1000.0;
+            if ir.need_edit {
+                i_pos_tot += 1;
+                if let chime_rewrite::VoiceRepairDecision::Edit(rep) = dec {
+                    i_edit_ms.push(dt);
+                    let ok = ir.must_contain.iter().all(|k| rep.contains(k.as_str()))
+                        && ir
+                            .must_not_contain
+                            .iter()
+                            .all(|k| !rep.contains(k.as_str()));
+                    if ok {
+                        i_pos_ok += 1;
+                    } else {
+                        println!(
+                            "[MISS ITN/MS POS {} {}] draft={:?} -> rep={:?}",
+                            ir.id, ir.cat, ir.draft, rep
+                        );
+                    }
+                } else {
+                    i_keep_ms.push(dt);
+                    println!(
+                        "[MISS ITN/MS POS {} {}] draft={:?} -> {:?}",
+                        ir.id, ir.cat, ir.draft, dec
+                    );
+                }
+            } else {
+                i_neg_tot += 1;
+                if matches!(dec, chime_rewrite::VoiceRepairDecision::Keep) {
+                    i_keep_ms.push(dt);
+                    i_neg_ok += 1;
+                } else {
+                    i_edit_ms.push(dt);
+                    println!(
+                        "[MISS ITN/MS NEG {} {}] draft={:?} -> {:?}",
+                        ir.id, ir.cat, ir.draft, dec
+                    );
+                }
+            }
+        }
+        i_keep_ms.sort_by(f64::total_cmp);
+        i_edit_ms.sort_by(f64::total_cmp);
+        println!(
+            "=== DES-372 ITN + Multi-Sentence Gate-5 (30 blind cases) ===\nEditPos: {}/{} \
+             ({:.1}%), KeepNeg: {}/{} ({:.1}%), total={}/30 | keep_p50={:.1}ms, edit_p50={:.1}ms",
+            i_pos_ok,
+            i_pos_tot,
+            100.0 * f64::from(i_pos_ok) / f64::from(i_pos_tot.max(1)),
+            i_neg_ok,
+            i_neg_tot,
+            100.0 * f64::from(i_neg_ok) / f64::from(i_neg_tot.max(1)),
+            i_pos_ok + i_neg_ok,
+            i_keep_ms.get(i_keep_ms.len() / 2).copied().unwrap_or(0.0),
+            i_edit_ms.get(i_edit_ms.len() / 2).copied().unwrap_or(0.0),
+        );
+
+        // Frozen 40-case CANCEL + ASR Typo + Full ITN Gate-5
+        // (`benchmarks/voice_cancel_and_full_itn_eval_40.jsonl`).
+        let ci_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../benchmarks/voice_cancel_and_full_itn_eval_40.jsonl");
+        if ci_path.is_file() {
+            #[derive(serde::Deserialize)]
+            struct CancelItnRow {
+                id: String,
+                cat: String,
+                expected_action: String,
+                draft: String,
+                must_contain: Vec<String>,
+                must_not_contain: Vec<String>,
+            }
+            let raw_ci = std::fs::read_to_string(&ci_path).expect("read cancel/itn eval");
+            let ci_rows: Vec<CancelItnRow> = raw_ci
+                .lines()
+                .filter(|l| !l.trim().is_empty())
+                .map(|l| serde_json::from_str(l).expect("parse cancel/itn row"))
+                .collect();
+            let (mut cn_ok, mut cn_tot) = (0usize, 0);
+            let (mut ed_ok, mut ed_tot) = (0usize, 0);
+            let (mut kp_ok, mut kp_tot) = (0usize, 0);
+            for cr in &ci_rows {
+                let (dec, _, _) = rewriter
+                    .run_voice_self_repair_gate(&cr.draft, None, &[])
+                    .expect("cancel/itn gate");
+                let ok = match cr.expected_action.as_str() {
+                    "CANCEL" => {
+                        cn_tot += 1;
+                        let pass = matches!(dec, chime_rewrite::VoiceRepairDecision::Cancel);
+                        cn_ok += usize::from(pass);
+                        pass
+                    }
+                    "KEEP" => {
+                        kp_tot += 1;
+                        let pass = matches!(dec, chime_rewrite::VoiceRepairDecision::Keep);
+                        kp_ok += usize::from(pass);
+                        pass
+                    }
+                    "EDIT" => {
+                        ed_tot += 1;
+                        let pass = if let chime_rewrite::VoiceRepairDecision::Edit(ref rep) = dec {
+                            cr.must_contain.iter().all(|k| rep.contains(k.as_str()))
+                                && cr
+                                    .must_not_contain
+                                    .iter()
+                                    .all(|k| !rep.contains(k.as_str()))
+                        } else {
+                            false
+                        };
+                        ed_ok += usize::from(pass);
+                        pass
+                    }
+                    _ => false,
+                };
+                if !ok {
+                    println!(
+                        "[MISS CANCEL/ITN {} {} exp={}] draft={:?} -> {:?}",
+                        cr.id, cr.cat, cr.expected_action, cr.draft, dec
+                    );
+                }
+            }
+            println!(
+                "=== DES-372 CANCEL + Typo + Full ITN Gate-5 (40 blind cases) ===\nCANCEL: {}/{}, \
+                 EDIT: {}/{}, KEEP: {}/{}, TOTAL: {}/40",
+                cn_ok,
+                cn_tot,
+                ed_ok,
+                ed_tot,
+                kp_ok,
+                kp_tot,
+                cn_ok + ed_ok + kp_ok,
+            );
+        }
+
+        // Real held-out flight-recorder production probes (#658, #660, #644, #647).
+        let prod_probes: [(&str, &str); 4] = [
+            (
+                "#658",
+                "喂，你好，现在的这个结果怎么样？我感觉速度好像还是挺快的，呃，\
+                 接下来我们安排一个会议在明天下午三点到四点，呃，不对，呃，明天下午五点到六点。",
+            ),
+            (
+                "#660",
+                "so let's do a meeting for 4 p m tomorrow for code review, oh no, a 5 p m.",
+            ),
+            (
+                "#644",
+                "let's do a meeting at 3 p.m. tomorrow afternoon, no, at 4 p.m.",
+            ),
+            ("#647", "呃，然后H1呃A一百，然后不断的去查，直到拿到GPU。"),
+        ];
+        println!("=== Real Flight-Recorder Production Probes (held out from training) ===");
+        for (pid, draft) in prod_probes {
+            let t1 = Instant::now();
+            let (dec, _, _) = rewriter
+                .run_voice_self_repair_gate(draft, None, &[])
+                .expect("prod probe");
+            println!(
+                "  [{pid}] ({:.1}ms) -> {:?}",
+                t1.elapsed().as_secs_f64() * 1000.0,
+                dec
+            );
+        }
     }
 }

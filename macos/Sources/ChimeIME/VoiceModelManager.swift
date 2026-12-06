@@ -38,6 +38,7 @@ final class ChimeProgressDownloader: NSObject, URLSessionDownloadDelegate, @unch
         cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
         cfg.timeoutIntervalForRequest = 30
         cfg.timeoutIntervalForResource = timeoutSeconds
+        ChimeNetworkProxy.apply(to: cfg)
 
         let expected = fallbackTotalBytes.map { Int64(min($0, UInt64(Int64.max))) } ?? 0
         let delegate = ChimeProgressDownloader(
@@ -201,8 +202,13 @@ public struct VoiceModelPack: Sendable {
     private struct PartialVoiceConfig: Decodable {
         struct TextConfig: Decodable {
             let hidden_size: Int?
+            let vocab_size: Int?
+        }
+        struct QuantConfig: Decodable {
+            let decoder_bits: Int?
         }
         let text: TextConfig?
+        let quantization: QuantConfig?
     }
 
     public var isInstalled: Bool {
@@ -241,6 +247,15 @@ public struct VoiceModelPack: Sendable {
             return .pro
         }
         return .standard
+    }
+
+    public var installedDecoderBits: Int? {
+        guard isInstalled else { return nil }
+        let cfgURL = packDirectory.appendingPathComponent("voice_config.json")
+        guard let data = try? Data(contentsOf: cfgURL),
+              let cfg = try? JSONDecoder().decode(PartialVoiceConfig.self, from: data)
+        else { return nil }
+        return cfg.quantization?.decoder_bits
     }
 
     public func writeInstalledVersion(_ version: String, tier: VoiceModelTier = .standard) {
@@ -650,7 +665,7 @@ public struct VoiceModelPack: Sendable {
         try fm.moveItem(at: candidateDir, to: editTaggerDirectory)
     }
 
-    private static func sha256Hex(of fileURL: URL) throws -> String {
+    static func sha256Hex(of fileURL: URL) throws -> String {
         let handle = try FileHandle(forReadingFrom: fileURL)
         defer { try? handle.close() }
         var hasher = SHA256()
@@ -706,6 +721,11 @@ public final class VoiceModelManager: ObservableObject {
         self.activeExternalAdapterCount = pack.activeExternalAdapterCount
         self.localVoiceSampleCount = Self.countLocalVoiceDebugSamples()
         self.diskUsageBytes = pack.totalDiskUsageBytes
+        if pack.isInstalled && pack.installedTier == .pro {
+            Task { @MainActor [weak self] in
+                await self?.syncProAcousticLoraIfNeeded()
+            }
+        }
     }
 
     public var formattedDiskUsage: String {
@@ -928,6 +948,9 @@ public final class VoiceModelManager: ObservableObject {
                     }
                     targetPack.writeEditTaggerVersion(manifest?.voice_edit_tagger_version ?? "0.25.0")
                 }
+                if tier == .pro {
+                    await self.syncProAcousticLoraIfNeeded(force: true)
+                }
             } catch {
                 if !Task.isCancelled {
                     self.errorMessage = error.localizedDescription
@@ -937,6 +960,102 @@ public final class VoiceModelManager: ObservableObject {
             self.progressMessage = nil
             self.downloadFraction = nil
             self.downloadTask = nil
+        }
+    }
+
+    /// Automatically fetches and SHA-256-verifies the lightweight (`~2.8 MB`) Audio-Encoder-Only
+    /// Rank-24 LoRA overlay (`adapters/acoustic_enc_r24.{safetensors,json}` — `Wave 9` Gate-5
+    /// winner) into an installed `Pro 1.7B` voice pack without re-downloading the `850 MB` base.
+    public func syncProAcousticLoraIfNeeded(force: Bool = false) async {
+        guard pack.isInstalled, pack.installedTier == .pro else { return }
+        // `acoustic_enc_r24` was trained strictly for the 3-bit 51K `Pro S2.2` checkpoint
+        // (`decoder_bits == 3`). Never mount it onto a 4-bit full-vocab pack.
+        if (pack.installedDecoderBits ?? 3) != 3 {
+            return
+        }
+
+        if ChimeUpdateManager.shared.latestManifest == nil {
+            await ChimeUpdateManager.shared.refreshManifest(userInitiated: false)
+        }
+        guard let manifest = ChimeUpdateManager.shared.latestManifest,
+              let version = manifest.voice_pro_lora_version, !version.isEmpty,
+              let urlStr = manifest.voice_pro_lora_url, let url = URL(string: urlStr),
+              let expectedSha = manifest.voice_pro_lora_sha256?
+                  .trimmingCharacters(in: .whitespacesAndNewlines)
+                  .lowercased(),
+              !expectedSha.isEmpty
+        else {
+            return
+        }
+
+        let adaptersDir = pack.adaptersDirectory
+        let weightsURL = adaptersDir.appendingPathComponent("acoustic_enc_r24.safetensors")
+        let markerURL = adaptersDir.appendingPathComponent(".acoustic_enc_r24_version")
+        let installedVersion = (try? String(contentsOf: markerURL, encoding: .utf8))?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if !force,
+           FileManager.default.fileExists(atPath: weightsURL.path),
+           installedVersion == version
+        {
+            return
+        }
+
+        let rootDir = pack.rootDirectory
+        let expectedBytes = manifest.voice_pro_lora_bytes ?? 3_200_000
+        let installed: Bool = await Task.detached(priority: .utility) {
+            let fm = FileManager.default
+            let tmpZip = rootDir.appendingPathComponent(".voice-lora-\(UUID().uuidString).zip")
+            let staging = rootDir.appendingPathComponent(".voice-lora-extract-\(UUID().uuidString)", isDirectory: true)
+            defer {
+                try? fm.removeItem(at: tmpZip)
+                try? fm.removeItem(at: staging)
+            }
+            do {
+                try fm.createDirectory(at: rootDir, withIntermediateDirectories: true)
+                let dlResp = try await ChimeProgressDownloader.download(
+                    from: url,
+                    to: tmpZip,
+                    fallbackTotalBytes: expectedBytes,
+                    timeoutSeconds: 180
+                ) { _, _ in }
+                guard let dlHttp = dlResp as? HTTPURLResponse, (200..<300).contains(dlHttp.statusCode) else {
+                    return false
+                }
+                let actualSha = try VoiceModelPack.sha256Hex(of: tmpZip)
+                guard actualSha == expectedSha else { return false }
+
+                try fm.createDirectory(at: staging, withIntermediateDirectories: true)
+                let ditto = Process()
+                ditto.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
+                ditto.arguments = ["-x", "-k", tmpZip.path, staging.path]
+                try ditto.run()
+                ditto.waitUntilExit()
+                guard ditto.terminationStatus == 0 else { return false }
+
+                let names = ["acoustic_enc_r24.safetensors", "acoustic_enc_r24.json"]
+                guard names.allSatisfy({ fm.fileExists(atPath: staging.appendingPathComponent($0).path) }) else {
+                    return false
+                }
+                try fm.createDirectory(at: adaptersDir, withIntermediateDirectories: true)
+                for name in names {
+                    let src = staging.appendingPathComponent(name)
+                    let dst = adaptersDir.appendingPathComponent(name)
+                    let tmpDst = adaptersDir.appendingPathComponent(".\(name).tmp-\(UUID().uuidString)")
+                    try fm.copyItem(at: src, to: tmpDst)
+                    _ = try fm.replaceItemAt(dst, withItemAt: tmpDst)
+                }
+                try Data(version.utf8).write(to: markerURL, options: .atomic)
+                return true
+            } catch {
+                return false
+            }
+        }.value
+
+        if installed {
+            if !ChimeVoiceController.shared.isActive {
+                ChimeVoiceController.shared.shutdownWorker()
+            }
+            refresh()
         }
     }
 

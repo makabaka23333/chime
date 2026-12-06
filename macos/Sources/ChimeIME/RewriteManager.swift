@@ -271,6 +271,7 @@ public final class RewriteManager: ObservableObject {
     private var downloadTask: Task<Void, Never>?
 
     public init(rootDirectory: URL? = nil) {
+        let isDefaultRoot = rootDirectory == nil
         if let rootDirectory {
             self.rootDirectory = rootDirectory
         } else {
@@ -278,6 +279,11 @@ public final class RewriteManager: ObservableObject {
                 .appendingPathComponent("Library/Application Support/Chime/rewrite-models", isDirectory: true)
         }
         refreshInstalledState()
+        if isDefaultRoot && isPackInstalled(RewriteModelPackSpec.qwen3_1_7b.id) {
+            Task { @MainActor [weak self] in
+                await self?.syncRewriteLoraOverlayIfNeeded()
+            }
+        }
     }
 
     // MARK: - Memory Policy & Intent Routing
@@ -286,17 +292,6 @@ public final class RewriteManager: ObservableObject {
     /// the host to shut down `--voice-worker` before starting `--rewrite-worker`.
     public nonisolated static func shouldEvictVoiceWorkerBeforeRewrite() -> Bool {
         ProcessInfo.processInfo.physicalMemory <= lowMemoryEvictionThresholdBytes
-    }
-
-    /// Deterministic `< 0.2 ms` Swift mirror of `chime_rewrite::classify_selection_intent` for
-    /// instant UI routing before spawning `--rewrite-worker`.
-    public nonisolated static func isRewriteInstruction(selectedText: String, utterance: String) -> Bool {
-        guard !selectedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            return false
-        }
-        let normalized = normalizeUtterance(utterance)
-        guard !normalized.isEmpty else { return false }
-        return isChineseImperative(normalized) || isEnglishImperative(normalized)
     }
 
     // MARK: - Model Pack Discovery & Management
@@ -382,6 +377,13 @@ public final class RewriteManager: ObservableObject {
                         self.downloadFraction = frac
                     }
                 }
+                if spec.id == RewriteModelPackSpec.qwen3_1_7b.id {
+                    await MainActor.run {
+                        self.downloadProgressMessage = "正在同步 15 MB 改写专用 LoRA 增强包…"
+                        self.downloadFraction = nil
+                    }
+                    await self.syncRewriteLoraOverlayIfNeeded(force: true)
+                }
             } catch {
                 if !Task.isCancelled {
                     self.downloadErrorMessage = error.localizedDescription
@@ -392,6 +394,141 @@ public final class RewriteManager: ObservableObject {
             self.downloadFraction = nil
             self.downloadTask = nil
         }
+    }
+
+    private struct RewriteLoraManifest: Decodable {
+        let rewrite_lora_version: String?
+        let rewrite_lora_url: String?
+        let rewrite_lora_sha256: String?
+        let rewrite_lora_bytes: UInt64?
+    }
+
+    /// Automatically fetches and SHA-256-verifies the distilled Rank-16 Rewrite LoRA overlay
+    /// (`rewrite_lora.safetensors` + `rewrite_lora_config.json`, `~15 MB`) into an installed
+    /// `qwen3-1.7b-instruct-4bit-g64` pack directory (`Wave 6`, Gate-5 winner).
+    public func syncRewriteLoraOverlayIfNeeded(force: Bool = false) async {
+        let packDir = packDirectory(for: RewriteModelPackSpec.qwen3_1_7b.id)
+        guard Self.isValidRewriteModelDirectory(packDir) else { return }
+
+        let manifestURL = URL(string: "https://tyrchen.github.io/chime/releases-manifest.json")!
+        var req = URLRequest(url: manifestURL)
+        req.cachePolicy = .reloadIgnoringLocalCacheData
+        req.timeoutInterval = 15
+        guard let (data, resp) = try? await URLSession.shared.data(for: req),
+              let http = resp as? HTTPURLResponse,
+              (200..<300).contains(http.statusCode),
+              let manifest = try? JSONDecoder().decode(RewriteLoraManifest.self, from: data),
+              let version = manifest.rewrite_lora_version, !version.isEmpty,
+              let urlStr = manifest.rewrite_lora_url, let url = URL(string: urlStr),
+              let expectedSha = manifest.rewrite_lora_sha256?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !expectedSha.isEmpty
+        else {
+            return
+        }
+
+        let loraFile = packDir.appendingPathComponent("rewrite_lora.safetensors")
+        let markerFile = packDir.appendingPathComponent(".rewrite_lora_version")
+        let installedVersion = (try? String(contentsOf: markerFile, encoding: .utf8))?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if !force, FileManager.default.fileExists(atPath: loraFile.path), installedVersion == version {
+            return
+        }
+
+        let rootDir = rootDirectory
+        let installed: Bool = await Task.detached(priority: .utility) {
+            let fm = FileManager.default
+            let tmpZip = rootDir.appendingPathComponent(".lora-\(UUID().uuidString).zip")
+            let staging = rootDir.appendingPathComponent(".lora-extract-\(UUID().uuidString)", isDirectory: true)
+            defer {
+                try? fm.removeItem(at: tmpZip)
+                try? fm.removeItem(at: staging)
+            }
+            do {
+                let dlResp = try await ChimeProgressDownloader.download(
+                    from: url,
+                    to: tmpZip,
+                    fallbackTotalBytes: manifest.rewrite_lora_bytes ?? 16_000_000,
+                    timeoutSeconds: 300
+                ) { _, _ in }
+                guard let dlHttp = dlResp as? HTTPURLResponse, (200..<300).contains(dlHttp.statusCode) else {
+                    return false
+                }
+                let actualSha = try Self.sha256Hex(of: tmpZip)
+                guard actualSha == expectedSha else {
+                    rewriteLog.error("rewrite LoRA SHA-256 mismatch: expected \(expectedSha, privacy: .public), got \(actualSha, privacy: .public)")
+                    return false
+                }
+                try fm.createDirectory(at: staging, withIntermediateDirectories: true)
+                let ditto = Process()
+                ditto.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
+                ditto.arguments = ["-x", "-k", tmpZip.path, staging.path]
+                try ditto.run()
+                ditto.waitUntilExit()
+                guard ditto.terminationStatus == 0 else { return false }
+
+                let srcWeights = staging.appendingPathComponent("rewrite_lora.safetensors")
+                let srcConfig = staging.appendingPathComponent("rewrite_lora_config.json")
+                guard fm.fileExists(atPath: srcWeights.path), fm.fileExists(atPath: srcConfig.path) else {
+                    return false
+                }
+
+                for name in ["rewrite_lora.safetensors", "rewrite_lora_config.json"] {
+                    let src = staging.appendingPathComponent(name)
+                    let dst = packDir.appendingPathComponent(name)
+                    let tmpDst = packDir.appendingPathComponent(".\(name).tmp-\(UUID().uuidString)")
+                    try fm.copyItem(at: src, to: tmpDst)
+                    _ = try fm.replaceItemAt(dst, withItemAt: tmpDst)
+                }
+                try Data(version.utf8).write(to: markerFile, options: .atomic)
+                rewriteLog.info("installed distilled Rewrite LoRA v\(version, privacy: .public)")
+                return true
+            } catch {
+                rewriteLog.error("rewrite LoRA sync failed: \(error.localizedDescription, privacy: .public)")
+                return false
+            }
+        }.value
+
+        if installed {
+            // Restart warm workers lazily on next voice/rewrite so the new LoRA overlay takes
+            // effect immediately without requiring a manual restart of Chime.
+            if case .idle = state {
+                shutdownWorker()
+            }
+            ChimeVoiceController.shared.shutdownWorker()
+            refreshInstalledState()
+        }
+    }
+
+    /// Pre-warms `--rewrite-worker` in the background on >16 GiB Macs when `Qwen3-1.7B` is
+    /// installed so the shared Unix socket serves 1-token selection-intent & voice-repair RPCs
+    /// with zero cold-start latency.
+    public func warmWorkerIfAvailable() {
+        guard !Self.shouldEvictVoiceWorkerBeforeRewrite(),
+              connection == nil,
+              let packDir = installedPackDirectory(),
+              let exeURL = Bundle.main.executableURL
+        else {
+            return
+        }
+        guard let conn = try? RewriteWorkerConnection(
+            executableURL: exeURL,
+            onEvent: { [weak self] event in
+                Task { @MainActor in
+                    self?.handleWorkerEvent(event)
+                }
+            },
+            onExit: { [weak self] status in
+                Task { @MainActor in
+                    self?.handleWorkerExit(status: status)
+                }
+            }
+        ) else {
+            return
+        }
+        connection = conn
+        loadedModelDir = nil
+        isWorkerRunning = true
+        _ = conn.send(InboundLoadCmd(model_dir: packDir.path))
     }
 
     public func cancelDownload() {
@@ -735,171 +872,5 @@ public final class RewriteManager: ObservableObject {
             hasher.update(data: chunk)
         }
         return hasher.finalize().map { String(format: "%02x", $0) }.joined()
-    }
-
-    // MARK: - Deterministic Intent Helpers (Swift mirror of `crates/rewrite/src/intent.rs`)
-
-    private nonisolated static func normalizeUtterance(_ raw: String) -> String {
-        let trimSet = CharacterSet.whitespacesAndNewlines
-            .union(CharacterSet(charactersIn: "。，！？；：.,!?;:"))
-        return raw.trimmingCharacters(in: trimSet)
-    }
-
-    private nonisolated static func stripChinesePolitePrefix(_ input: String) -> String {
-        var s = input
-        let prefixes = ["请你", "请", "麻烦你", "麻烦", "能不能", "可以", "能否", "先", "直接"]
-        while true {
-            let before = s
-            for p in prefixes where s.hasPrefix(p) {
-                s = String(s.dropFirst(p.count)).trimmingCharacters(in: .whitespaces)
-            }
-            if s == before { return s }
-        }
-    }
-
-    private nonisolated static func isChineseImperative(_ utterance: String) -> Bool {
-        let s = stripChinesePolitePrefix(utterance)
-        guard !s.isEmpty else { return false }
-
-        if s.hasPrefix("把") {
-            let afterBa = String(s.dropFirst())
-            if let rest = stripChineseSelectionPronoun(afterBa) {
-                let verbs = [
-                    "改", "翻", "转", "总结", "润色", "精简", "扩写", "缩写", "简化", "整理",
-                    "修", "格式化", "换", "重写", "优化", "压缩", "拆", "合并", "提炼", "提取",
-                    "纠正", "校对", "调整", "变", "写得", "说得", "弄成", "做成", "排"
-                ]
-                if verbs.contains(where: { rest.hasPrefix($0) }) { return true }
-            }
-        }
-
-        let directPrefixes = [
-            "翻译成", "翻译为", "翻译一下", "翻成", "译成", "译为",
-            "改成", "改为", "改写成", "改写为", "改写一下", "改写",
-            "重写成", "重写为", "重写一下", "重写",
-            "转成", "转为", "转换成", "转换为", "换成",
-            "写得更", "说得更", "改得更"
-        ]
-        if directPrefixes.contains(where: { s.hasPrefix($0) }) { return true }
-
-        let bareVerbs: Set<String> = ["翻译", "润色", "精简", "总结", "扩写", "缩写", "简化", "整理", "格式化", "校对", "纠错"]
-        if bareVerbs.contains(s) { return true }
-
-        for helper in ["帮我", "给我", "帮忙"] where s.hasPrefix(helper) {
-            let rest = String(s.dropFirst(helper.count)).trimmingCharacters(in: .whitespaces)
-            let actions = [
-                "把", "改", "润色", "翻译", "翻成", "总结", "精简", "扩写", "缩写", "简化",
-                "修", "整理", "格式化", "重写", "优化", "校对", "纠正", "纠错", "提炼",
-                "转", "换", "用", "压缩"
-            ]
-            if actions.contains(where: { rest.hasPrefix($0) }) { return true }
-        }
-
-        if s.hasPrefix("用") {
-            let rest = String(s.dropFirst())
-            let restLower = rest.lowercased()
-            let zhStyles = [
-                "英文", "英语", "中文", "汉语", "日语", "日文", "法语", "法文", "德语", "德文",
-                "韩语", "韩文", "西班牙语", "更正式", "更口语", "更简洁", "更专业", "更礼貌",
-                "更委婉", "更自然", "更地道", "更学术", "正式", "口语", "书面", "专业", "简洁",
-                "列表", "要点", "表格", "项目符号", "分点"
-            ]
-            let enStyles = ["markdown", "json", "yaml", "toml", "html", "bullet", "english", "chinese"]
-            if zhStyles.contains(where: { rest.hasPrefix($0) }) || enStyles.contains(where: { restLower.hasPrefix($0) }) {
-                return true
-            }
-        }
-
-        let standalonePrefixes = [
-            "总结一下", "总结成", "总结为", "总结出", "总结提炼",
-            "润色一下", "润色成", "润色为",
-            "精简一下", "精简成", "精简为",
-            "扩写一下", "扩写成", "扩写为",
-            "缩写一下", "缩写成", "缩写为",
-            "简化一下", "简化成", "简化为",
-            "整理一下", "整理成", "整理为",
-            "格式化一下", "格式化成", "格式化为",
-            "提炼一下", "提炼成", "提炼为",
-            "优化一下", "校对一下"
-        ]
-        if standalonePrefixes.contains(where: { s.hasPrefix($0) }) { return true }
-
-        for fixPrefix in ["修一下", "修改", "修正", "改一下", "改正", "纠正", "修"] where s.hasPrefix(fixPrefix) {
-            var rest = String(s.dropFirst(fixPrefix.count))
-            if rest.hasPrefix("一下") { rest = String(rest.dropFirst(2)) }
-            rest = rest.trimmingCharacters(in: .whitespaces)
-            let targets = ["语法", "拼写", "错别字", "错字", "标点", "语病", "格式", "排版", "错误"]
-            if targets.contains(where: { rest.hasPrefix($0) }) { return true }
-        }
-
-        return false
-    }
-
-    private nonisolated static func stripChineseSelectionPronoun(_ afterBa: String) -> String? {
-        if afterBa.hasPrefix("这") {
-            let afterZhe = String(afterBa.dropFirst())
-            let classifiers = [
-                "一段", "一句", "一些", "一个", "一篇", "一块", "一行",
-                "段话", "句话", "段文字", "段内容", "部分",
-                "段", "句", "些", "个", "篇", "块", "行", "话", "里"
-            ]
-            for c in classifiers where afterZhe.hasPrefix(c) {
-                return String(afterZhe.dropFirst(c.count)).trimmingCharacters(in: .whitespaces)
-            }
-            return afterZhe.trimmingCharacters(in: .whitespaces)
-        }
-        for pron in ["它", "上面", "下面", "选中部分", "选中内容", "选中的", "原文", "内容"] where afterBa.hasPrefix(pron) {
-            return String(afterBa.dropFirst(pron.count)).trimmingCharacters(in: .whitespaces)
-        }
-        return nil
-    }
-
-    private nonisolated static func isEnglishImperative(_ utterance: String) -> Bool {
-        var s = utterance.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
-        for prefix in ["please ", "can you please ", "could you please ", "can you ", "could you ", "would you ", "help me "] {
-            if s.hasPrefix(prefix) {
-                s = String(s.dropFirst(prefix.count)).trimmingCharacters(in: .whitespaces)
-            }
-        }
-        guard !s.isEmpty else { return false }
-
-        let verbs = [
-            "translate", "rewrite", "summarize", "summarise", "polish",
-            "shorten", "expand", "rephrase", "paraphrase", "proofread",
-            "simplify", "condense"
-        ]
-        if verbs.contains(where: { s == $0 || s.hasPrefix("\($0) ") }) { return true }
-
-        if s.hasPrefix("make ") {
-            let rest = String(s.dropFirst(5))
-            if ["this ", "it ", "these ", "the text ", "this sentence ", "this paragraph "].contains(where: { rest.hasPrefix($0) }) {
-                return true
-            }
-        }
-        if s.hasPrefix("fix ") {
-            var rest = String(s.dropFirst(4))
-            if rest.hasPrefix("the ") { rest = String(rest.dropFirst(4)) }
-            let targets = ["grammar", "spelling", "typo", "typos", "punctuation", "formatting", "errors", "mistakes", "this", "it", "all "]
-            if targets.contains(where: { rest.hasPrefix($0) }) { return true }
-        }
-        if s.hasPrefix("convert ") {
-            let rest = String(s.dropFirst(8))
-            if ["this to ", "this into ", "it to ", "it into ", "these to ", "these into ", "to ", "into "].contains(where: { rest.hasPrefix($0) }) {
-                return true
-            }
-        }
-        if s.hasPrefix("turn ") {
-            let rest = String(s.dropFirst(5))
-            if ["this into ", "it into ", "these into "].contains(where: { rest.hasPrefix($0) }) {
-                return true
-            }
-        }
-        if s.hasPrefix("format ") {
-            let rest = String(s.dropFirst(7))
-            if ["this", "it", "as ", "to ", "into "].contains(where: { rest.hasPrefix($0) }) {
-                return true
-            }
-        }
-        return false
     }
 }

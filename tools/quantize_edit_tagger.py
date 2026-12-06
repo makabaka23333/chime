@@ -77,10 +77,19 @@ def quantize_edit_tagger(
     bayes_action_weights: Optional[Sequence[float]] = None,
 ) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
-    src_st = src_dir / "edit_tagger_fp16.safetensors"
-    if not src_st.is_file():
-        src_st = src_dir / "model.safetensors"
-    assert src_st.is_file(), f"Missing safetensors in {src_dir}"
+    src_st = next(
+        (
+            p
+            for p in (
+                src_dir / "edit_tagger_v6_bf16.safetensors",
+                src_dir / "edit_tagger_fp16.safetensors",
+                src_dir / "model.safetensors",
+            )
+            if p.is_file()
+        ),
+        None,
+    )
+    assert src_st is not None, f"Missing safetensors in {src_dir}"
 
     cfg = json.loads((src_dir / "config.json").read_text(encoding="utf-8"))
     raw = mx.load(str(src_st))

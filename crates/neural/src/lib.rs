@@ -22,8 +22,8 @@ pub use crate::{
         apply_session_entity_bonus, decode_constrained_beam, decode_constrained_beam_cancellable,
     },
     mlx_backend::{
-        AttentionMask, EagleGhostHead, LoraMountSpec, LoraRouting, MlxBeamKv, MlxLoraAdapter,
-        MlxPrefixCache, MlxTransformer, SMART_PUNCT_LABELS, SmartPunctHead,
+        AttentionMask, EagleGhostHead, LoraMountSpec, LoraRouterHead, LoraRouting, MlxBeamKv,
+        MlxLoraAdapter, MlxPrefixCache, MlxTransformer, SMART_PUNCT_LABELS, SmartPunctHead,
     },
     pinyin_trie::{ChannelConfig, TokenEdge, TokenPinyinIndex},
     tier2::{HfBpeTokenizer, Tier2Config, Tier2Reranker},
@@ -97,39 +97,63 @@ impl CompactVocab {
     }
 
     /// Greedy longest-match subword/character tokenizer over `text` (up to 6-char pieces).
+    /// Encodes `text` using canonical BPE merge-rank order (lower token ID = earlier merge) so
+    /// Stage-2 neural scoring sees the exact same subword segmentation as Qwen3 pretraining
+    /// (e.g. `非常好了` -> `["非常", "好了"]` instead of OOD greedy `["非常好", "了"]`, `挺好的` ->
+    /// `["挺", "好的"]`).
     #[must_use]
     pub fn encode(&self, text: &str, prepend_bos: bool) -> Vec<u32> {
-        let mut char_bounds: smallvec::SmallVec<[(usize, char); 64]> =
-            text.char_indices().collect();
-        let n_chars = char_bounds.len();
-        let mut ids = Vec::with_capacity(n_chars + usize::from(prepend_bos));
+        let mut ids = Vec::with_capacity(text.chars().count() + usize::from(prepend_bos));
         if prepend_bos {
             ids.push(self.bos_token);
         }
-        // Append sentinel end-of-string byte offset for branch-free slicing `&text[b0..b1]`.
-        char_bounds.push((text.len(), '\0'));
-        let mut i = 0usize;
-        while i < n_chars {
-            if char_bounds[i].1.is_whitespace() {
-                i += 1;
-                continue;
+        let mut spans: smallvec::SmallVec<[(usize, usize); 64]> = smallvec::SmallVec::new();
+        for run in text.split_whitespace() {
+            spans.clear();
+            let mut it = run.char_indices().peekable();
+            while let Some((b0, _)) = it.next() {
+                let b1 = it.peek().map_or(run.len(), |&(next_b, _)| next_b);
+                spans.push((b0, b1));
             }
-            let b_start = char_bounds[i].0;
-            let max_span = (n_chars - i).min(6);
-            let mut matched = None;
-            for span in (1..=max_span).rev() {
-                let b_end = char_bounds[i + span].0;
-                if let Some(&id) = self.pieces.get(&text[b_start..b_end]) {
-                    matched = Some((id, span));
+            while spans.len() > 1 {
+                // Canonical BPE: merge the adjacent pair whose combined token has the smallest ID.
+                let mut best: Option<(u32, usize, usize)> = None; // (token_id, start_idx, width)
+                for idx in 0..spans.len() - 1 {
+                    let slice = &run[spans[idx].0..spans[idx + 1].1];
+                    if let Some(&tid) = self.pieces.get(slice)
+                        && best.is_none_or(|(best_tid, _, _)| tid < best_tid)
+                    {
+                        best = Some((tid, idx, 2));
+                    }
+                }
+                // Pruned-vocab fallback: if no 2-piece merge exists, allow a direct 3-piece span
+                // when an intermediate 2-char token was pruned from the compact vocabulary.
+                if best.is_none() && spans.len() >= 3 {
+                    for idx in 0..spans.len() - 2 {
+                        let slice = &run[spans[idx].0..spans[idx + 2].1];
+                        if let Some(&tid) = self.pieces.get(slice)
+                            && best.is_none_or(|(best_tid, _, _)| tid < best_tid)
+                        {
+                            best = Some((tid, idx, 3));
+                        }
+                    }
+                }
+                let Some((_, idx, width)) = best else {
                     break;
+                };
+                let merged_end = spans[idx + width - 1].1;
+                spans[idx].1 = merged_end;
+                for _ in 1..width {
+                    spans.remove(idx + 1);
                 }
             }
-            if let Some((id, span)) = matched {
-                ids.push(id);
-                i += span;
-            } else {
-                ids.push(self.unk_token);
-                i += 1;
+            for &(b0, b1) in &spans {
+                let tid = self
+                    .pieces
+                    .get(&run[b0..b1])
+                    .copied()
+                    .unwrap_or(self.unk_token);
+                ids.push(tid);
             }
         }
         ids
@@ -154,6 +178,7 @@ pub struct SafetensorsReranker {
     pinyin_index: Option<TokenPinyinIndex>,
     tier2: Option<Tier2Reranker>,
     smart_punct: Option<SmartPunctHead>,
+    lora_router: Option<LoraRouterHead>,
     eagle_ghost: Option<EagleGhostHead>,
     closure_token_ids: Vec<u32>,
     closure_weight: f32,
@@ -211,6 +236,12 @@ impl SafetensorsReranker {
         let smart_punct_path = model_dir.join("smart_punct_head_fp16.safetensors");
         let smart_punct = if smart_punct_path.is_file() {
             SmartPunctHead::load_safetensors(&smart_punct_path).ok()
+        } else {
+            None
+        };
+        let lora_router_path = model_dir.join("lora_router_head_fp16.safetensors");
+        let lora_router = if lora_router_path.is_file() {
+            LoraRouterHead::load_safetensors(&lora_router_path).ok()
         } else {
             None
         };
@@ -274,6 +305,7 @@ impl SafetensorsReranker {
             pinyin_index,
             tier2: None,
             smart_punct,
+            lora_router,
             eagle_ghost,
             closure_token_ids,
             closure_weight,
@@ -285,6 +317,64 @@ impl SafetensorsReranker {
     #[must_use]
     pub const fn has_smart_punct(&self) -> bool {
         self.smart_punct.is_some()
+    }
+
+    /// Returns `true` when the optional `LoraRouterHead` (`~257 KB` FP16) semantic domain router
+    /// sidecar is loaded.
+    #[must_use]
+    pub const fn has_lora_router(&self) -> bool {
+        self.lora_router.is_some()
+    }
+
+    /// Predicts `[p_general, p_classical, p_developer]` for `text` using the resident `BI-12L`
+    /// embedding table + [`LoraRouterHead`] (`< 0.05 ms` on Metal).
+    #[must_use]
+    pub fn predict_domain_probs(&self, text: &str) -> Option<[f32; 3]> {
+        let router = self.lora_router.as_ref()?;
+        let mut ids = self.vocab.encode(text, false);
+        ids.retain(|&id| id != self.vocab.unk_token);
+        if ids.is_empty() {
+            return None;
+        }
+        // Cap to the most recent 48 tokens so long left context stays O(1).
+        let start = ids.len().saturating_sub(48);
+        self.mlx_model
+            .predict_lora_domain_probs(router, &ids[start..])
+            .ok()
+    }
+
+    fn compute_active_lora_scales(
+        &self,
+        app_bundle_id: &str,
+        left_context: &str,
+        candidate_texts: &[String],
+    ) -> Vec<f32> {
+        if self.mlx_model.lora_count() == 0 {
+            return Vec::new();
+        }
+        let domain_probs = self.lora_router.as_ref().and_then(|_| {
+            let mut probe = String::new();
+            let tail_start = left_context
+                .char_indices()
+                .rev()
+                .nth(31)
+                .map_or(0, |(idx, _)| idx);
+            probe.push_str(&left_context[tail_start..]);
+            if let Some(top) = candidate_texts.first() {
+                probe.push_str(top);
+            }
+            if probe.trim().is_empty() {
+                None
+            } else {
+                self.predict_domain_probs(&probe)
+            }
+        });
+        self.mlx_model.compute_lora_scales_with_probs(
+            app_bundle_id,
+            left_context,
+            candidate_texts,
+            domain_probs,
+        )
     }
 
     /// Returns `true` when the optional `EagleGhostHead` (`~8.27 MB` 4-bit) sidecar is loaded.
@@ -584,9 +674,7 @@ impl SafetensorsReranker {
         }
         let is_pc = self.is_pinyin_conditioned();
         let prefix_ids = self.build_route_a_prefix_ids(left_context, raw_input, scheme);
-        let lora_scales = self
-            .mlx_model
-            .compute_lora_scales(app_bundle_id, left_context, &[]);
+        let lora_scales = self.compute_active_lora_scales(app_bundle_id, left_context, &[]);
 
         let eos_slice = [self.vocab.bos_token];
         let (eff_closure_ids, eff_closure_w): (&[u32], f32) = if is_pc {
@@ -972,8 +1060,7 @@ impl SafetensorsReranker {
         let prefix_ids = self.build_route_a_prefix_ids(left_context, raw_input, scheme);
 
         let lora_scales =
-            self.mlx_model
-                .compute_lora_scales(app_bundle_id, left_context, candidate_texts);
+            self.compute_active_lora_scales(app_bundle_id, left_context, candidate_texts);
 
         if self
             .mlx_model
@@ -1125,8 +1212,7 @@ impl SafetensorsReranker {
         }
 
         let lora_scales =
-            self.mlx_model
-                .compute_lora_scales(app_bundle_id, left_context, candidate_texts);
+            self.compute_active_lora_scales(app_bundle_id, left_context, candidate_texts);
 
         // Candidate Longest Common Prefix (LCP) KV-Cache reuse: when all valid candidates share
         // the same character length and at least 1 common leading token (typical for long-sentence
@@ -1306,9 +1392,7 @@ impl SafetensorsReranker {
             return vec![None; candidate_texts.len()];
         }
 
-        let lora_scales = self
-            .mlx_model
-            .compute_lora_scales("", left_context, candidate_texts);
+        let lora_scales = self.compute_active_lora_scales("", left_context, candidate_texts);
         if self
             .mlx_model
             .ensure_prefix_cached_with_scales(&prefix_ids, &lora_scales, &mut self.kv_cache)
@@ -1729,5 +1813,55 @@ mod tests {
             Some("出去玩"),
             "expected clean anti-repetition EAGLE-1L phrase, got {draft:?}"
         );
+
+        // 5. Phase 3A: Learned 257 KB semantic LoRA router replaces hardcoded classical wordlists
+        if model_dir
+            .join("lora_router_head_fp16.safetensors")
+            .is_file()
+        {
+            assert!(slm.has_lora_router());
+            let cls_probs = slm
+                .predict_domain_probs("沧海月明珠有泪，蓝田日暖玉生烟")
+                .unwrap_or_else(|| std::process::abort());
+            let gen_probs = slm
+                .predict_domain_probs("今天天气不错，咱们去吃火锅吧")
+                .unwrap_or_else(|| std::process::abort());
+            let dev_probs = slm
+                .predict_domain_probs("帮我 review 一下这个 Rust PR 的内存泄漏")
+                .unwrap_or_else(|| std::process::abort());
+            assert!(
+                cls_probs[1] > 0.80,
+                "expected high classical prob for archaic-particle-free Tang poem, got \
+                 {cls_probs:?}"
+            );
+            assert!(
+                gen_probs[1] < 0.35 && gen_probs[0] > 0.50,
+                "expected modern 5/7-char colloquial to stay general, got {gen_probs:?}"
+            );
+            assert!(
+                dev_probs[2] > 0.80,
+                "expected high developer prob for bilingual tech prose, got {dev_probs:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_compact_vocab_canonical_bpe_merge_rank_encoding() {
+        let mut pieces = HashMap::new();
+        pieces.insert("非".to_string(), 10);
+        pieces.insert("常".to_string(), 11);
+        pieces.insert("好".to_string(), 403);
+        pieces.insert("了".to_string(), 230);
+        pieces.insert("非常".to_string(), 1059);
+        pieces.insert("好了".to_string(), 5809);
+        pieces.insert("非常好".to_string(), 9487);
+        let vocab = CompactVocab {
+            pieces,
+            bos_token: 0,
+            unk_token: 1,
+        };
+        // Canonical BPE merges `非常`(1059) and `好了`(5809) BEFORE `非常好`(9487), avoiding OOD
+        // greedy `[非常好, 了]`.
+        assert_eq!(vocab.encode("非常好了", false), vec![1059, 5809]);
     }
 }

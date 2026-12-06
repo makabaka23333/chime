@@ -1,0 +1,40 @@
+{"id":"cn_pos_01","cat":"cancel_zh","lang":"zh","expected_action":"CANCEL","draft":"呃，算了算了，别发了。","must_contain":[],"must_not_contain":[]}
+{"id":"cn_pos_02","cat":"cancel_zh","lang":"zh","expected_action":"CANCEL","draft":"算了，取消吧，我不说了。","must_contain":[],"must_not_contain":[]}
+{"id":"cn_pos_03","cat":"cancel_zh","lang":"zh","expected_action":"CANCEL","draft":"当我没说，删掉吧。","must_contain":[],"must_not_contain":[]}
+{"id":"cn_pos_04","cat":"cancel_zh","lang":"zh","expected_action":"CANCEL","draft":"明天下午三点开会，算了别发了，取消。","must_contain":[],"must_not_contain":[]}
+{"id":"cn_pos_05","cat":"cancel_zh","lang":"zh","expected_action":"CANCEL","draft":"呃，不对，不要发出去，作废吧。","must_contain":[],"must_not_contain":[]}
+{"id":"cn_pos_06","cat":"cancel_en","lang":"en","expected_action":"CANCEL","draft":"Never mind, cancel that.","must_contain":[],"must_not_contain":[]}
+{"id":"cn_pos_07","cat":"cancel_en","lang":"en","expected_action":"CANCEL","draft":"Forget it, don't send that.","must_contain":[],"must_not_contain":[]}
+{"id":"cn_pos_08","cat":"cancel_en","lang":"en","expected_action":"CANCEL","draft":"Actually scratch all of that, never mind.","must_contain":[],"must_not_contain":[]}
+{"id":"cn_pos_09","cat":"cancel_mix","lang":"mixed","expected_action":"CANCEL","draft":"算了，never mind，先不发了。","must_contain":[],"must_not_contain":[]}
+{"id":"cn_pos_10","cat":"cancel_mix","lang":"mixed","expected_action":"CANCEL","draft":"cancel 掉吧，刚才那句不要了。","must_contain":[],"must_not_contain":[]}
+{"id":"cn_neg_01","cat":"cancel_hard_neg","lang":"zh","expected_action":"KEEP","draft":"如果算了账发现成本太高，我们就换个小一点的模型。","must_contain":["算了账"],"must_not_contain":[]}
+{"id":"cn_neg_02","cat":"cancel_hard_neg","lang":"zh","expected_action":"KEEP","draft":"取消按钮放在弹窗的左下角比较符合习惯。","must_contain":["取消按钮"],"must_not_contain":[]}
+{"id":"cn_neg_03","cat":"cancel_hard_neg","lang":"zh","expected_action":"KEEP","draft":"不要直接覆盖用户本地的 SQLite 数据库。","must_contain":["不要直接覆盖"],"must_not_contain":[]}
+{"id":"cn_neg_04","cat":"cancel_hard_neg","lang":"zh","expected_action":"KEEP","draft":"这个订单已经被客户主动取消了。","must_contain":["主动取消"],"must_not_contain":[]}
+{"id":"cn_neg_05","cat":"cancel_hard_neg","lang":"zh","expected_action":"KEEP","draft":"今天这顿饭就算了，下次我请大家吃。","must_contain":["下次我请"],"must_not_contain":[]}
+{"id":"cn_neg_06","cat":"cancel_hard_neg","lang":"en","expected_action":"KEEP","draft":"Please cancel the redundant staging job before merging.","must_contain":["cancel","staging"],"must_not_contain":[]}
+{"id":"cn_neg_07","cat":"cancel_hard_neg","lang":"en","expected_action":"KEEP","draft":"Do not forget to run the offline regression gate before tagging.","must_contain":["regression gate"],"must_not_contain":[]}
+{"id":"cn_neg_08","cat":"cancel_hard_neg","lang":"en","expected_action":"KEEP","draft":"Never mind the minor warnings, the release build succeeded.","must_contain":["release build succeeded"],"must_not_contain":[]}
+{"id":"cn_neg_09","cat":"cancel_hard_neg","lang":"mixed","expected_action":"KEEP","draft":"如果按 Esc 键就会触发 cancel 回调并关闭浮窗。","must_contain":["Esc","cancel"],"must_not_contain":[]}
+{"id":"cn_neg_10","cat":"cancel_hard_neg","lang":"mixed","expected_action":"KEEP","draft":"这笔交易作废之后需要同步更新后台状态。","must_contain":["作废","后台状态"],"must_not_contain":[]}
+{"id":"itn2_01","cat":"en_typo","lang":"en","expected_action":"EDIT","draft":"We need to improove the startup latency on older Macs.","must_contain":["improve","startup latency"],"must_not_contain":["improove"]}
+{"id":"itn2_02","cat":"en_typo","lang":"en","expected_action":"EDIT","draft":"Did you recieve the updated notarized installer package?","must_contain":["receive","notarized"],"must_not_contain":["recieve"]}
+{"id":"itn2_03","cat":"en_casing_strict","lang":"en","expected_action":"EDIT","draft":"let's check the a p i timeout at 4 p m tomorrow.","must_contain":["Let's","API","4 p.m."],"must_not_contain":["a p i","4 p m"]}
+{"id":"itn2_04","cat":"en_casing_strict","lang":"en","expected_action":"EDIT","draft":"i think the c p u load is fine now, wait no, g p u load.","must_contain":["I think","GPU"],"must_not_contain":["c p u","g p u","wait no"]}
+{"id":"itn2_05","cat":"mix_upper_acronym","lang":"mixed","expected_action":"EDIT","draft":"刚才在 iOS十八 上测了一下 g p u 和 a i 的推理耗时。","must_contain":["iOS 18","GPU","AI"],"must_not_contain":["iOS十八","g p u","a i"]}
+{"id":"itn2_06","cat":"mix_version_file","lang":"mixed","expected_action":"EDIT","draft":"请把 v 零点二八点二 的改动写进 readme 点 md 里。","must_contain":["v0.28.2","README.md"],"must_not_contain":["零点二八","点 md"]}
+{"id":"itn2_07","cat":"mix_dotted_file","lang":"mixed","expected_action":"EDIT","draft":"检查一下 cargo 点 toml 和 agents 点 md 有没有漏改。","must_contain":["Cargo.toml","AGENTS.md"],"must_not_contain":["点 toml","点 md"]}
+{"id":"itn2_08","cat":"parallel_repair","lang":"zh","expected_action":"EDIT","draft":"一个长文在不同的输入法下面不是，不同的字体下面怎么样才能显示得干净漂亮？","must_contain":["一个长文","不同的字体下面","干净漂亮"],"must_not_contain":["输入法下面","不是"]}
+{"id":"itn2_09","cat":"stutter_restart","lang":"zh","expected_action":"EDIT","draft":"我们明天，我们明天上午十点在三楼会议室过一下方案。","must_contain":["我们明天上午十点","三楼会议室"],"must_not_contain":["我们明天，我们明天"]}
+{"id":"itn2_10","cat":"mix_hyphen_code","lang":"mixed","expected_action":"EDIT","draft":"把模型从 Qwen三 零点六B 升级到 Qwen三 一点七B 试试效果。","must_contain":["Qwen3","0.6B","1.7B"],"must_not_contain":["Qwen三","零点六","一点七"]}
+{"id":"keep2_01","cat":"clean_keep","lang":"en","expected_action":"KEEP","draft":"Let's ship v0.28.2 after verifying all 10 manifest URLs.","must_contain":["v0.28.2"],"must_not_contain":[]}
+{"id":"keep2_02","cat":"clean_keep","lang":"en","expected_action":"KEEP","draft":"I think the GPU memory footprint is already under 1.2 GB.","must_contain":["GPU","1.2 GB"],"must_not_contain":[]}
+{"id":"keep2_03","cat":"clean_keep","lang":"zh","expected_action":"KEEP","draft":"今天下午三点半在二楼会议室开周会，大概四十五分钟。","must_contain":["三点半","四十五分钟"],"must_not_contain":[]}
+{"id":"keep2_04","cat":"clean_keep","lang":"mixed","expected_action":"KEEP","draft":"已经把 Cargo.toml 和 README.md 同步更新到 main 分支了。","must_contain":["Cargo.toml","README.md"],"must_not_contain":[]}
+{"id":"keep2_05","cat":"clean_keep","lang":"mixed","expected_action":"KEEP","draft":"macOS 14 以上版本都支持这套 Metal 4-bit 量化管线。","must_contain":["macOS 14","Metal"],"must_not_contain":[]}
+{"id":"keep2_06","cat":"clean_keep","lang":"mixed","expected_action":"KEEP","draft":"staging 环境验证完之后直接推到 prod，不需要手动干预。","must_contain":["staging","prod"],"must_not_contain":[]}
+{"id":"keep2_07","cat":"clean_keep","lang":"en","expected_action":"KEEP","draft":"The API returned HTTP 200 with exact byte counts at 9:30 a.m.","must_contain":["API","9:30 a.m."],"must_not_contain":[]}
+{"id":"keep2_08","cat":"clean_keep","lang":"zh","expected_action":"KEEP","draft":"不是说这个方案不好，而是我们需要先跑完真机回归测试。","must_contain":["不是说","回归测试"],"must_not_contain":[]}
+{"id":"keep2_09","cat":"clean_keep","lang":"mixed","expected_action":"KEEP","draft":"先跑一遍 git status 确认工作区干净再打 tag。","must_contain":["git status"],"must_not_contain":[]}
+{"id":"keep2_10","cat":"clean_keep","lang":"zh","expected_action":"KEEP","draft":"这次优化把首字延迟压到了二十三毫秒，体感几乎没有卡顿。","must_contain":["二十三毫秒"],"must_not_contain":[]}

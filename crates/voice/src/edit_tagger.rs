@@ -21,7 +21,11 @@ use mlx_rs::{
     Array, Dtype as MlxDtype,
     fast::{rms_norm, rope, scaled_dot_product_attention},
     nn::silu,
-    ops::indexing::{TryIndexOp, argmax_axis, take_axis},
+    ops::{
+        concatenate,
+        indexing::{TryIndexOp, argmax_axis, take_axis},
+        softmax_axis,
+    },
     transforms::eval,
 };
 use serde::Deserialize;
@@ -219,6 +223,7 @@ const UTT_REWRITE: i32 = 2;
 
 const MAX_SEQ_LEN: usize = 384;
 const MAX_ENTITIES: usize = 16;
+const MAX_PREV_CHARS: usize = 96;
 
 /// Decision produced by [`BidirEditTagger::edit_draft`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -229,6 +234,15 @@ pub enum EditTagDecision {
     AbortNoop,
     /// Explicit cross-sentence rewrite intent (only emitted when `has_prev == true`).
     RewritePrev,
+    /// Intra-utterance spoken self-repair / slot replacement detected by the frozen-backbone
+    /// `SemanticRepairRouter` (`DES-372`). Carries the bounded `v3` fast-path reconstruction as an
+    /// immediate zero-degradation fallback when the slow-channel 1.7B model is unavailable.
+    SemanticRepair {
+        /// Exact `v3` fast-path output to use if the slow channel is unavailable or guarded out.
+        fast_fallback: String,
+        /// Router confidence probability scaled to `[0..=1000]`.
+        score_milli: u16,
+    },
 }
 
 #[derive(Debug, Deserialize)]
@@ -261,6 +275,26 @@ struct EditTaggerConfig {
     /// Present when `punct_head.2.bias` already had `-ln(w)` baked during export (`v2+`).
     #[serde(default)]
     bayes_punct_prior_weights: Option<Vec<f32>>,
+    /// Present when entity pointer includes a learnable `NULL` slot 0 (`v6+`).
+    #[serde(default)]
+    has_null_ent_slot: bool,
+    /// Present when the model was trained with `|P:<prev_tail>` cross-sentence context (`v6+`).
+    #[serde(default)]
+    supports_prev_context: bool,
+    /// Calibrated probability threshold for escalating to the `Qwen3-1.7B` slow channel.
+    #[serde(default = "default_repair_router_threshold")]
+    repair_router_threshold: f32,
+    /// Attention heads in the optional 1-layer Transformer `SemanticRepairRouter` (`v8b+`).
+    #[serde(default = "default_repair_router_num_heads")]
+    repair_router_num_heads: usize,
+}
+
+const fn default_repair_router_threshold() -> f32 {
+    0.70
+}
+
+const fn default_repair_router_num_heads() -> usize {
+    4
 }
 
 const fn default_rms_eps() -> f32 {
@@ -363,6 +397,229 @@ impl DenseLinearF32 {
     }
 }
 
+/// Optional 1-layer Bidirectional Self-Attention block (`d_model=256`, `4 heads`, `~1.7 MB` BF16)
+/// mounted inside [`RepairRouterHead`] so the router can attend across retracted and replacement
+/// spans while keeping all 84 `v3` backbone tensors 100% frozen (`DES-372`).
+#[derive(Debug)]
+struct RepairRouterTransformer {
+    in_proj: DenseLinearF32,
+    pos_emb: Array,
+    norm1: Array,
+    qkv: DenseLinearF32,
+    o_proj: DenseLinearF32,
+    norm2: Array,
+    ff1: DenseLinearF32,
+    ff2: DenseLinearF32,
+    d_model: usize,
+    num_heads: usize,
+    head_dim: usize,
+    max_pos: usize,
+}
+
+impl RepairRouterTransformer {
+    fn load(
+        raw: &mut std::collections::HashMap<String, Array>,
+        num_heads: usize,
+    ) -> Result<Self, VoiceError> {
+        let in_proj = DenseLinearF32::load(raw, "repair_router.in_proj")?;
+        let pos_emb = take_tensor(raw, "repair_router.pos_emb")?
+            .as_dtype(MlxDtype::Float32)
+            .map_err(|e| VoiceError::Mlx(e.to_string()))?;
+        let norm1 = take_tensor(raw, "repair_router.norm1")?
+            .as_dtype(MlxDtype::Float32)
+            .map_err(|e| VoiceError::Mlx(e.to_string()))?;
+        let qkv = DenseLinearF32::load(raw, "repair_router.qkv")?;
+        let o_proj = DenseLinearF32::load(raw, "repair_router.o_proj")?;
+        let norm2 = take_tensor(raw, "repair_router.norm2")?
+            .as_dtype(MlxDtype::Float32)
+            .map_err(|e| VoiceError::Mlx(e.to_string()))?;
+        let ff1 = DenseLinearF32::load(raw, "repair_router.ff1")?;
+        let ff2 = DenseLinearF32::load(raw, "repair_router.ff2")?;
+        let shape = pos_emb.shape();
+        if shape.len() != 2 {
+            return Err(VoiceError::Mlx(format!(
+                "repair_router.pos_emb expected 2D shape, got {shape:?}"
+            )));
+        }
+        let max_pos =
+            usize::try_from(shape[0]).map_err(|_| VoiceError::Mlx("bad pos_emb".into()))?;
+        let d_model =
+            usize::try_from(shape[1]).map_err(|_| VoiceError::Mlx("bad pos_emb".into()))?;
+        if d_model == 0 || !d_model.is_multiple_of(num_heads) {
+            return Err(VoiceError::Mlx(format!(
+                "repair_router d_model={d_model} not divisible by num_heads={num_heads}"
+            )));
+        }
+        Ok(Self {
+            in_proj,
+            pos_emb,
+            norm1,
+            qkv,
+            o_proj,
+            norm2,
+            ff1,
+            ff2,
+            d_model,
+            num_heads,
+            head_dim: d_model / num_heads,
+            max_pos,
+        })
+    }
+
+    fn collect_arrays<'a>(&'a self, out: &mut Vec<&'a Array>) {
+        self.in_proj.collect_arrays(out);
+        out.push(&self.pos_emb);
+        out.push(&self.norm1);
+        self.qkv.collect_arrays(out);
+        self.o_proj.collect_arrays(out);
+        out.push(&self.norm2);
+        self.ff1.collect_arrays(out);
+        self.ff2.collect_arrays(out);
+    }
+
+    #[allow(clippy::cast_precision_loss)]
+    fn forward(&self, h_draft: &Array) -> Result<Array, VoiceError> {
+        let seq = usize::try_from(h_draft.shape()[0])
+            .map_err(|_| VoiceError::Mlx("invalid router seq len".into()))?;
+        let s_i32 = mlx_dim("router_seq", seq)?;
+        let d_i32 = mlx_dim("router_d_model", self.d_model)?;
+        let nh_i32 = mlx_dim("router_heads", self.num_heads)?;
+        let hd_i32 = mlx_dim("router_head_dim", self.head_dim)?;
+
+        let mut x = self.in_proj.forward(h_draft)?; // [S, d_model]
+        let pos_slice = if seq <= self.max_pos {
+            self.pos_emb
+                .try_index((..s_i32, ..))
+                .map_err(|e| VoiceError::Mlx(format!("router pos_emb slice failed: {e}")))?
+        } else {
+            let max_last = mlx_dim("router_max_pos_last", self.max_pos.saturating_sub(1))?;
+            let idx: Vec<i32> = (0..seq)
+                .map(|i| mlx_dim("pos_i", i).map(|v| v.min(max_last)))
+                .collect::<Result<_, _>>()?;
+            let idx_arr = Array::from_slice(&idx, &[s_i32]);
+            take_axis(&self.pos_emb, &idx_arr, 0)
+                .map_err(|e| VoiceError::Mlx(format!("router pos_emb gather failed: {e}")))?
+        };
+        x = x
+            .add(&pos_slice)
+            .map_err(|e| VoiceError::Mlx(format!("router pos add failed: {e}")))?;
+
+        // 1. Bidirectional self-attention block
+        let xn = rms_norm(&x, Some(&self.norm1), 1e-6)
+            .map_err(|e| VoiceError::Mlx(format!("router norm1 failed: {e}")))?;
+        let qkv = self.qkv.forward(&xn)?; // [S, 3*d_model]
+        let q = qkv
+            .try_index((.., ..d_i32))
+            .and_then(|a| a.reshape(&[1, s_i32, nh_i32, hd_i32]))
+            .and_then(|a| a.transpose_axes(&[0, 2, 1, 3]))
+            .map_err(|e| VoiceError::Mlx(e.to_string()))?;
+        let k = qkv
+            .try_index((.., d_i32..2 * d_i32))
+            .and_then(|a| a.reshape(&[1, s_i32, nh_i32, hd_i32]))
+            .and_then(|a| a.transpose_axes(&[0, 2, 1, 3]))
+            .map_err(|e| VoiceError::Mlx(e.to_string()))?;
+        let v = qkv
+            .try_index((.., 2 * d_i32..))
+            .and_then(|a| a.reshape(&[1, s_i32, nh_i32, hd_i32]))
+            .and_then(|a| a.transpose_axes(&[0, 2, 1, 3]))
+            .map_err(|e| VoiceError::Mlx(e.to_string()))?;
+        let scale = 1.0_f32 / (self.head_dim as f32).sqrt();
+        let attn = scaled_dot_product_attention(&q, &k, &v, scale, None, None)
+            .and_then(|a| a.transpose_axes(&[0, 2, 1, 3]))
+            .and_then(|a| a.reshape(&[s_i32, d_i32]))
+            .map_err(|e| VoiceError::Mlx(format!("router sdpa failed: {e}")))?;
+        let o_out = self.o_proj.forward(&attn)?;
+        x = x.add(&o_out).map_err(|e| VoiceError::Mlx(e.to_string()))?;
+
+        // 2. SiLU FFN block
+        let xn2 = rms_norm(&x, Some(&self.norm2), 1e-6)
+            .map_err(|e| VoiceError::Mlx(format!("router norm2 failed: {e}")))?;
+        let f1 = self.ff1.forward(&xn2)?;
+        let f_act = silu(&f1).map_err(|e| VoiceError::Mlx(e.to_string()))?;
+        let f2 = self.ff2.forward(&f_act)?;
+        x.add(&f2).map_err(|e| VoiceError::Mlx(e.to_string()))
+    }
+}
+
+/// Binary semantic self-repair router (`~2.2 MB` BF16, `< 0.25 ms`) mounted on frozen
+/// `BidirEditTagger v3` hidden states (`DES-372`) to detect intra-utterance spoken self-repairs.
+#[derive(Debug)]
+struct RepairRouterHead {
+    transformer: Option<RepairRouterTransformer>,
+    probes_t: Array,
+    fc1: DenseLinearF32,
+    fc2: DenseLinearF32,
+    inv_sqrt_d: f32,
+    threshold: f32,
+}
+
+impl RepairRouterHead {
+    fn load(
+        raw: &mut std::collections::HashMap<String, Array>,
+        hidden_size: usize,
+        num_heads: usize,
+        threshold: f32,
+    ) -> Result<Self, VoiceError> {
+        let transformer = if raw.contains_key("repair_router.in_proj.weight") {
+            Some(RepairRouterTransformer::load(raw, num_heads.max(1))?)
+        } else {
+            None
+        };
+        let probes = take_tensor(raw, "repair_router.probes")?
+            .as_dtype(MlxDtype::Float32)
+            .map_err(|e| VoiceError::Mlx(e.to_string()))?;
+        let probes_t = transpose_2d(&probes)?; // [D_pool, P]
+        let fc1 = DenseLinearF32::load(raw, "repair_router.fc1")?;
+        let fc2 = DenseLinearF32::load(raw, "repair_router.fc2")?;
+        let pool_dim = transformer.as_ref().map_or(hidden_size, |t| t.d_model);
+        #[allow(clippy::cast_precision_loss)]
+        let inv_sqrt_d = 1.0_f32 / (pool_dim as f32).sqrt();
+        Ok(Self {
+            transformer,
+            probes_t,
+            fc1,
+            fc2,
+            inv_sqrt_d,
+            threshold,
+        })
+    }
+
+    fn collect_arrays<'a>(&'a self, out: &mut Vec<&'a Array>) {
+        if let Some(ref tr) = self.transformer {
+            tr.collect_arrays(out);
+        }
+        out.push(&self.probes_t);
+        self.fc1.collect_arrays(out);
+        self.fc2.collect_arrays(out);
+    }
+
+    /// Computes scalar router logit `[1, 1]` over `[S_draft, D]` FP32 hidden states.
+    fn forward_logit(&self, h_draft: &Array) -> Result<Array, VoiceError> {
+        let h_in = match &self.transformer {
+            Some(tr) => tr.forward(h_draft)?,
+            None => h_draft.clone(),
+        };
+        let scale = Array::from_f32(self.inv_sqrt_d);
+        let scores = h_in
+            .matmul(&self.probes_t)
+            .and_then(|s| s.multiply(&scale))
+            .map_err(|e| VoiceError::Mlx(format!("repair_router score matmul failed: {e}")))?;
+        let attn = softmax_axis(&scores, 0, true)
+            .map_err(|e| VoiceError::Mlx(format!("repair_router softmax failed: {e}")))?;
+        let attn_t = transpose_2d(&attn)?; // [P, S_draft]
+        let pooled = attn_t
+            .matmul(&h_in)
+            .map_err(|e| VoiceError::Mlx(format!("repair_router pool matmul failed: {e}")))?;
+        let flat_dim = pooled.size();
+        let flat = pooled
+            .reshape(&[1, mlx_dim("repair_router_flat", flat_dim)?])
+            .map_err(|e| VoiceError::Mlx(format!("repair_router reshape failed: {e}")))?;
+        let h1 = self.fc1.forward(&flat)?;
+        let act = silu(&h1).map_err(|e| VoiceError::Mlx(e.to_string()))?;
+        self.fc2.forward(&act)
+    }
+}
+
 /// 6-layer Bidirectional Qwen3-0.6B Edit-Tagging Pass 2 engine (`< 10 ms` on Apple Silicon Metal).
 #[derive(Debug)]
 pub struct BidirEditTagger {
@@ -376,7 +633,9 @@ pub struct BidirEditTagger {
     punct_head: MlpHead,
     ent_q: DenseLinearF32,
     ent_k: DenseLinearF32,
+    null_ent_key: Option<Array>,
     utt_head: MlpHead,
+    repair_router: Option<RepairRouterHead>,
 }
 
 impl BidirEditTagger {
@@ -472,9 +731,31 @@ impl BidirEditTagger {
         }
         let ent_q = DenseLinearF32::load(&mut raw, "ent_q")?;
         let ent_k = DenseLinearF32::load(&mut raw, "ent_k")?;
+        let null_ent_key = if raw.contains_key("null_ent_key") {
+            let k = take_tensor(&mut raw, "null_ent_key")?
+                .as_dtype(MlxDtype::Float32)
+                .map_err(|e| VoiceError::Mlx(e.to_string()))?;
+            let dim = k.shape().last().copied().unwrap_or(256);
+            Some(
+                k.reshape(&[1, dim])
+                    .map_err(|e| VoiceError::Mlx(format!("null_ent_key reshape failed: {e}")))?,
+            )
+        } else {
+            None
+        };
         let utt_head = MlpHead::load(&mut raw, "utt_head")?;
+        let repair_router = if raw.contains_key("repair_router.probes") {
+            Some(RepairRouterHead::load(
+                &mut raw,
+                cfg.hidden_size,
+                cfg.repair_router_num_heads,
+                cfg.repair_router_threshold,
+            )?)
+        } else {
+            None
+        };
 
-        let mut to_eval: Vec<&Array> = Vec::with_capacity(layers.len() * 14 + 24);
+        let mut to_eval: Vec<&Array> = Vec::with_capacity(layers.len() * 14 + 32);
         to_eval.push(&norm_w);
         for l in &layers {
             to_eval.push(&l.in_norm);
@@ -490,7 +771,13 @@ impl BidirEditTagger {
         punct_head.collect_arrays(&mut to_eval);
         ent_q.collect_arrays(&mut to_eval);
         ent_k.collect_arrays(&mut to_eval);
+        if let Some(ref k_null) = null_ent_key {
+            to_eval.push(k_null);
+        }
         utt_head.collect_arrays(&mut to_eval);
+        if let Some(ref rr) = repair_router {
+            rr.collect_arrays(&mut to_eval);
+        }
         eval_batch(&to_eval)?;
 
         let tagger = Self {
@@ -504,7 +791,9 @@ impl BidirEditTagger {
             punct_head,
             ent_q,
             ent_k,
+            null_ent_key,
             utt_head,
+            repair_router,
         };
         // Warm up bidirectional Metal kernels on a tiny synthetic draft.
         let _ = tagger.edit_draft("今天天气不错。", &["天气".to_string()], false);
@@ -516,15 +805,31 @@ impl BidirEditTagger {
     /// # Errors
     ///
     /// Returns [`VoiceError::Mlx`] if Metal execution fails.
+    pub fn edit_draft(
+        &self,
+        draft: &str,
+        entities: &[String],
+        has_prev: bool,
+    ) -> Result<EditTagDecision, VoiceError> {
+        self.edit_draft_with_prev(draft, entities, None, has_prev)
+    }
+
+    /// Runs ONE unmasked bidirectional Metal forward pass to tag `draft` against `entities` and
+    /// optional previous committed utterance context (`|P:<prev_tail>` for `v6+` checkpoints).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VoiceError::Mlx`] if Metal execution fails.
     #[allow(
         clippy::cast_possible_truncation,
         clippy::cast_precision_loss,
         clippy::too_many_lines
     )]
-    pub fn edit_draft(
+    pub fn edit_draft_with_prev(
         &self,
         draft: &str,
         entities: &[String],
+        prev_text: Option<&str>,
         has_prev: bool,
     ) -> Result<EditTagDecision, VoiceError> {
         let atoms = split_edit_atoms(draft);
@@ -532,8 +837,30 @@ impl BidirEditTagger {
             return Ok(EditTagDecision::AbortNoop);
         }
         let capped_ents: &[String] = &entities[..entities.len().min(MAX_ENTITIES)];
-        let (ids, atom_pos, ent_pos) = self.encode_input(&atoms, capped_ents);
+        let (ids, atom_pos, ent_pos, draft_tok_len) =
+            self.encode_input(&atoms, capped_ents, prev_text);
         let h_all = self.forward_hidden(&ids)?; // [1, S, D]
+
+        // Optional DES-372 frozen-backbone SemanticRepairRouter evaluated in the same forward pass.
+        // Structural information-theoretic invariant (zero keywords): a micro-utterance with <= 5
+        // non-punctuation/non-whitespace characters (`大样。`, `五十。`, `你好。`, `呃，算了。`)
+        // cannot contain both a retracted clause and a replacement clause.
+        let content_chars = draft
+            .chars()
+            .filter(|c| !c.is_whitespace() && !is_punct_char(*c))
+            .count();
+        let repair_logit_opt = if content_chars > 5
+            && let Some(ref router) = self.repair_router
+        {
+            let dl = mlx_dim("draft_tok_len", draft_tok_len.max(1))?;
+            let h_draft = h_all
+                .try_index((0, ..dl, ..))
+                .and_then(|a| a.as_dtype(MlxDtype::Float32))
+                .map_err(|e| VoiceError::Mlx(format!("repair_router slice failed: {e}")))?;
+            Some(router.forward_logit(&h_draft)?)
+        } else {
+            None
+        };
 
         // Gather atom hidden states `[A, D]` and `<bos>` hidden state `[1, D]`.
         let atom_idx_i32: Vec<i32> = atom_pos
@@ -581,9 +908,15 @@ impl BidirEditTagger {
                 .map_err(|e| VoiceError::Mlx(e.to_string()))?;
             let q_e = self.ent_q.forward(&h_atoms)?; // [A, 256]
             let k_e = self.ent_k.forward(&h_ents)?; // [E, 256]
-            let k_e_t = transpose_2d(&k_e)?; // [256, E]
+            let k_all = if let Some(ref k_null) = self.null_ent_key {
+                concatenate(&[k_null, &k_e], 0)
+                    .map_err(|e| VoiceError::Mlx(format!("null_ent_key concat failed: {e}")))?
+            } else {
+                k_e
+            };
+            let k_all_t = transpose_2d(&k_all)?; // [256, E] or [256, 1+E]
             let ptr_lg = q_e
-                .matmul(&k_e_t)
+                .matmul(&k_all_t)
                 .map_err(|e| VoiceError::Mlx(format!("entity pointer matmul failed: {e}")))?;
             let ap = argmax_axis(&act_lg, -1, false)
                 .map_err(|e| VoiceError::Mlx(format!("act argmax failed: {e}")))?;
@@ -592,16 +925,34 @@ impl BidirEditTagger {
             (ap, Some(pp))
         };
 
+        let mut eval_list: Vec<&Array> = vec![&act_lg, &act_pred, &pnc_pred, &utt_pred];
         if let Some(ref pp) = ptr_pred {
-            eval([&act_lg, &act_pred, &pnc_pred, &utt_pred, pp])
-                .map_err(|e| VoiceError::Mlx(e.to_string()))?;
-        } else {
-            eval([&act_lg, &act_pred, &pnc_pred, &utt_pred])
-                .map_err(|e| VoiceError::Mlx(e.to_string()))?;
+            eval_list.push(pp);
         }
+        if let Some(ref rl) = repair_logit_opt {
+            eval_list.push(rl);
+        }
+        eval_batch(&eval_list)?;
+
+        let repair_prob_opt =
+            if let (Some(router), Some(rl)) = (&self.repair_router, &repair_logit_opt) {
+                let logit = rl.as_slice::<f32>()[0];
+                let prob = 1.0_f32 / (1.0_f32 + (-logit).exp());
+                (prob >= router.threshold).then_some(prob)
+            } else {
+                None
+            };
 
         let utt_cls = utt_pred.as_slice::<u32>()[0].cast_signed();
         if utt_cls == UTT_ABORT {
+            if let Some(prob) = repair_prob_opt {
+                #[allow(clippy::cast_sign_loss)]
+                let score_milli = (prob * 1000.0).round().clamp(0.0, 1000.0) as u16;
+                return Ok(EditTagDecision::SemanticRepair {
+                    fast_fallback: draft.trim().to_string(),
+                    score_milli,
+                });
+            }
             return Ok(EditTagDecision::AbortNoop);
         }
         if utt_cls == UTT_REWRITE && has_prev {
@@ -662,28 +1013,73 @@ impl BidirEditTagger {
                 acts[i] = ACT_KEEP;
             }
         }
+        let has_null_slot = self.null_ent_key.is_some() || self.cfg.has_null_ent_slot;
         let ptrs: Vec<i32> = match ptr_pred {
             Some(pp) => pp
                 .as_slice::<u32>()
                 .iter()
-                .map(|&v| v.cast_signed())
+                .map(|&v| {
+                    let raw = v.cast_signed();
+                    if has_null_slot {
+                        if raw <= 0 { -1 } else { raw - 1 }
+                    } else {
+                        raw
+                    }
+                })
                 .collect(),
-            None => vec![0; acts.len()],
+            None => vec![-1; acts.len()],
         };
         let reconstructed = apply_structural_post_invariants(
             draft,
             &atoms,
             &reconstruct_from_tags(&atoms, &acts, &pncs, &ptrs, capped_ents),
         );
+        if let Some(prob) = repair_prob_opt {
+            #[allow(clippy::cast_sign_loss)]
+            let score_milli = (prob * 1000.0).round().clamp(0.0, 1000.0) as u16;
+            return Ok(EditTagDecision::SemanticRepair {
+                fast_fallback: reconstructed,
+                score_milli,
+            });
+        }
         Ok(EditTagDecision::Append(reconstructed))
+    }
+
+    /// Evaluates the optional `SemanticRepairRouter` probability (`[0.0, 1.0]`) on `draft` alone.
+    ///
+    /// Returns `Ok(None)` when the loaded checkpoint does not carry `repair_router.*` tensors.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VoiceError::Mlx`] if Metal execution fails.
+    pub fn predict_repair_prob(&self, draft: &str) -> Result<Option<f32>, VoiceError> {
+        let Some(ref router) = self.repair_router else {
+            return Ok(None);
+        };
+        let atoms = split_edit_atoms(draft);
+        if atoms.is_empty() {
+            return Ok(Some(0.0));
+        }
+        let (ids, _, _, draft_tok_len) = self.encode_input(&atoms, &[], None);
+        let h_all = self.forward_hidden(&ids)?;
+        let dl = mlx_dim("draft_tok_len", draft_tok_len.max(1))?;
+        let h_draft = h_all
+            .try_index((0, ..dl, ..))
+            .and_then(|a| a.as_dtype(MlxDtype::Float32))
+            .map_err(|e| VoiceError::Mlx(format!("repair_router slice failed: {e}")))?;
+        let rl = router.forward_logit(&h_draft)?;
+        eval([&rl]).map_err(|e| VoiceError::Mlx(e.to_string()))?;
+        let logit = rl.as_slice::<f32>()[0];
+        Ok(Some(1.0_f32 / (1.0_f32 + (-logit).exp())))
     }
 
     fn encode_input(
         &self,
         atoms: &[String],
         entities: &[String],
-    ) -> (Vec<u32>, Vec<usize>, Vec<usize>) {
-        let mut ids: Vec<u32> = Vec::with_capacity(atoms.len() * 2 + entities.len() * 4 + 8);
+        prev_text: Option<&str>,
+    ) -> (Vec<u32>, Vec<usize>, Vec<usize>, usize) {
+        let mut ids: Vec<u32> = Vec::with_capacity(atoms.len() * 2 + entities.len() * 4 + 24);
         ids.push(self.bos_id);
         let mut atom_pos = Vec::with_capacity(atoms.len());
         for a in atoms {
@@ -695,11 +1091,29 @@ impl BidirEditTagger {
                 ids.extend(toks);
             }
         }
+        let draft_tok_len = ids.len().min(MAX_SEQ_LEN);
         let mut ent_pos = Vec::with_capacity(entities.len());
         for (idx, ent) in entities.iter().take(MAX_ENTITIES).enumerate() {
             ent_pos.push(ids.len());
             ids.extend(self.bpe.encode_u32(&format!("|{}:", idx + 1)));
             ids.extend(self.bpe.encode_u32(ent));
+        }
+        if self.cfg.supports_prev_context
+            && let Some(prev) = prev_text
+        {
+            let trimmed = prev.trim();
+            if !trimmed.is_empty() {
+                let tail: String = trimmed
+                    .chars()
+                    .rev()
+                    .take(MAX_PREV_CHARS)
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .collect();
+                ids.extend(self.bpe.encode_u32("|P:"));
+                ids.extend(self.bpe.encode_u32(&tail));
+            }
         }
         if ids.len() > MAX_SEQ_LEN {
             ids.truncate(MAX_SEQ_LEN);
@@ -715,7 +1129,7 @@ impl BidirEditTagger {
                 *p = last_i;
             }
         }
-        (ids, atom_pos, ent_pos)
+        (ids, atom_pos, ent_pos, draft_tok_len)
     }
 
     #[allow(clippy::cast_precision_loss)]
@@ -947,7 +1361,45 @@ fn is_sub_span_grounded(span_atoms: &[String], entity: &str) -> bool {
         return false;
     }
     if entity_has_cjk {
-        return true;
+        let span_has_cjk = joined.chars().any(is_cjk);
+        let entity_has_ascii = entity.chars().any(|c| c.is_ascii_alphanumeric());
+        // Invariant 3: a pure-CJK entity (`是要`) MUST NEVER overwrite a pure-ASCII span
+        // (`rewrite`), and any CJK replacement requires phonetic or character grounding.
+        if !span_has_cjk && !entity_has_ascii {
+            return false;
+        }
+        if joined == entity {
+            return true;
+        }
+        if !PhoneticMemoryIndex::from_terms([entity])
+            .retrieve_for_draft(&joined, 1)
+            .is_empty()
+        {
+            return true;
+        }
+        let shared_cjk = joined
+            .chars()
+            .filter(|&c| is_cjk(c) && entity.chars().any(|ec| ec == c))
+            .count();
+        if shared_cjk >= 1 && joined.chars().filter(|&c| is_cjk(c)).count() >= 2 {
+            return true;
+        }
+        if entity_has_ascii {
+            let span_alnum: String = joined
+                .chars()
+                .filter(char::is_ascii_alphanumeric)
+                .map(|c| c.to_ascii_lowercase())
+                .collect();
+            let ent_alnum: String = entity
+                .chars()
+                .filter(char::is_ascii_alphanumeric)
+                .map(|c| c.to_ascii_lowercase())
+                .collect();
+            if !span_alnum.is_empty() && span_alnum == ent_alnum {
+                return true;
+            }
+        }
+        return false;
     }
 
     let span_has_ascii = span_atoms
@@ -1040,6 +1492,58 @@ fn push_punct_with_precedence<'a>(out: &mut Vec<&'a str>, punct: &'a str) {
 /// Deterministic reconstruction matching
 /// `tools/train_v29_bidir_edit_tagger.py::reconstruct_from_tags` bit-for-bit, upgraded with the
 /// universal punctuation precedence lattice so filler deletion can never create adjacent marks.
+/// Returns `true` when `atoms[i]` is the opening comma of a comma-wrapped hesitation filler
+/// (`，呃，` / `，嗯，`) whose flanking commas and filler atoms were all marked `ACT_DEL`, AND both
+/// flanking clauses are long independent clauses (`>= 8` non-punct atoms on the left AND `>= 8`
+/// non-punct atoms on the right). For short clauses (`那数字，呃，已经很好了。` ->
+/// `那数字已经很好了。`, `...句子里的逗号，嗯，不应该存在。` -> `...句子里的逗号不应该存在。`),
+/// dropping the filler drops BOTH flanking commas so no orphan comma remains (#818/#820).
+fn is_deleted_comma_wrapped_filler(atoms: &[String], actions: &[i32], i: usize) -> bool {
+    let n = atoms.len();
+    if !matches!(atoms[i].as_str(), "，" | ",") || i + 2 >= n {
+        return false;
+    }
+    let mut j = i + 1;
+    while j < n
+        && actions.get(j).copied().unwrap_or(ACT_KEEP) == ACT_DEL
+        && is_spoken_hesitation_atom(&atoms[j])
+    {
+        j += 1;
+    }
+    if !(j > i + 1
+        && j < n
+        && matches!(atoms[j].as_str(), "，" | ",")
+        && actions.get(j).copied().unwrap_or(ACT_KEEP) == ACT_DEL)
+    {
+        return false;
+    }
+    let left_clause_atoms = (0..i)
+        .rev()
+        .take_while(|&k| {
+            actions.get(k).copied().unwrap_or(ACT_KEEP) == ACT_DEL
+                || single_punct_char(&atoms[k]).is_none()
+        })
+        .filter(|&k| {
+            actions.get(k).copied().unwrap_or(ACT_KEEP) != ACT_DEL
+                && single_punct_char(&atoms[k]).is_none()
+        })
+        .count();
+    let right_clause_atoms = (j + 1..n)
+        .take_while(|&k| {
+            actions.get(k).copied().unwrap_or(ACT_KEEP) == ACT_DEL
+                || single_punct_char(&atoms[k]).is_none()
+        })
+        .filter(|&k| {
+            actions.get(k).copied().unwrap_or(ACT_KEEP) != ACT_DEL
+                && single_punct_char(&atoms[k]).is_none()
+        })
+        .count();
+    left_clause_atoms >= 8 && right_clause_atoms >= 8
+}
+
+/// Deterministic reconstruction matching
+/// `tools/train_v29_bidir_edit_tagger.py::reconstruct_from_tags` bit-for-bit, upgraded with the
+/// universal punctuation precedence lattice so filler deletion can never create adjacent marks.
 #[must_use]
 pub fn reconstruct_from_tags(
     atoms: &[String],
@@ -1055,6 +1559,12 @@ pub fn reconstruct_from_tags(
         let act = actions.get(i).copied().unwrap_or(ACT_KEEP);
         let p_id = puncts.get(i).copied().unwrap_or(0);
         if act == ACT_DEL {
+            if !out.is_empty()
+                && out.last().and_then(|s| single_punct_char(s)).is_none()
+                && is_deleted_comma_wrapped_filler(atoms, actions, i)
+            {
+                push_punct_with_precedence(&mut out, "，");
+            }
             in_active_sub = false;
             continue;
         }
@@ -1385,6 +1895,23 @@ fn retract_parallel_self_repairs(input: &str) -> String {
     chars.into_iter().collect()
 }
 
+/// Removes accidental ASCII whitespace strictly flanked by two CJK Han characters (e.g.
+/// `"但是 你 不 去 follow up 的 话"` -> `"但是你不去 follow up 的话"`), while preserving all
+/// spaces around ASCII words and punctuation.
+#[must_use]
+pub(crate) fn strip_cjk_inter_char_spaces(input: &str) -> String {
+    let chars: Vec<char> = input.chars().collect();
+    let n = chars.len();
+    let mut out = String::with_capacity(input.len());
+    for i in 0..n {
+        if chars[i] == ' ' && i > 0 && i + 1 < n && is_cjk(chars[i - 1]) && is_cjk(chars[i + 1]) {
+            continue;
+        }
+        out.push(chars[i]);
+    }
+    out
+}
+
 /// Ensures script-consistent punctuation and standard English spacing:
 /// 1. In pure-Latin/English utterances (`0` CJK chars), maps all full-width CJK punctuation
 ///    (`，。？！；：、“”‘’（）`) to ASCII so Chinese commas never leak into English prose
@@ -1467,19 +1994,34 @@ pub(crate) fn normalize_script_punctuation_and_spacing(input: &str) -> String {
         let nxt = chars[i + 1];
         if matches!(ch, ',' | '?' | '!' | ';') && nxt.is_ascii_alphabetic() {
             out.push(' ');
-        } else if ch == '.' && nxt.is_ascii_uppercase() {
-            // Insert space after `.` only when preceded by a multi-char ASCII word (`>= 2`
-            // alnum) or closing quote/paren (`"`, `'`, `)`) and followed by a TitleCase word
-            // (`Uppercase` + `lowercase`, e.g. `"yes".Although` -> `"yes". Although`), so
-            // acronyms (`U.S.`), versions (`v0.27`), and filenames (`agents.md`) stay intact.
-            let next_is_title_word = i + 2 < n && chars[i + 2].is_ascii_lowercase();
-            let prev_is_closing = i > 0 && matches!(chars[i - 1], '"' | '\'' | ')');
-            let prev_word_len = (0..i)
-                .rev()
-                .take_while(|&k| chars[k].is_ascii_alphanumeric())
-                .count();
-            if next_is_title_word && (prev_is_closing || prev_word_len >= 2) {
+        } else if ch == '.' && nxt.is_ascii_alphanumeric() {
+            // 1. Dotted single-letter abbreviations (`p.m.`, `a.m.`, `e.g.`, `i.e.`, `U.S.`)
+            //    followed by an English word (`3 p.m.tomorrow` -> `3 p.m. tomorrow`), without
+            //    splitting longer dotted acronyms (`U.S.A.`), filenames (`agents.md`), versions
+            //    (`v0.28`), or decimals (`3.14`).
+            let is_dotted_abbrev = i >= 3
+                && chars[i - 1].is_ascii_alphabetic()
+                && chars[i - 2] == '.'
+                && chars[i - 3].is_ascii_alphabetic()
+                && (i == 3 || !chars[i - 4].is_ascii_alphanumeric())
+                && !(i + 2 < n && chars[i + 2] == '.');
+            if is_dotted_abbrev && nxt.is_ascii_alphabetic() {
                 out.push(' ');
+            } else if nxt.is_ascii_uppercase() {
+                // 2. Insert space after `.` only when preceded by a multi-char ASCII word (`>= 2`
+                //    alnum) or closing quote/paren (`"`, `'`, `)`) and followed by a TitleCase word
+                //    (`Uppercase` + `lowercase`, e.g. `"yes".Although` -> `"yes". Although`), so
+                //    acronyms (`U.S.`), versions (`v0.27`), and filenames (`agents.md`) stay
+                //    intact.
+                let next_is_title_word = i + 2 < n && chars[i + 2].is_ascii_lowercase();
+                let prev_is_closing = i > 0 && matches!(chars[i - 1], '"' | '\'' | ')');
+                let prev_word_len = (0..i)
+                    .rev()
+                    .take_while(|&k| chars[k].is_ascii_alphanumeric())
+                    .count();
+                if next_is_title_word && (prev_is_closing || prev_word_len >= 2) {
+                    out.push(' ');
+                }
             }
         }
     }
@@ -1520,9 +2062,10 @@ fn apply_structural_post_invariants(draft: &str, atoms: &[String], reconstructed
         }
     }
 
-    // Guard 2: ultra-short utterance (`<= 4` non-punct atoms, no internal punct in draft) must not
-    // have internal commas injected between adjacent characters (e.g. `"继续吧。"` ->
-    // `"继，续，吧。"`).
+    // Guard 2: short utterance (`<= 12` non-punct atoms) whose Pass-1 draft had no internal clause
+    // commas (ignoring any leading filler like `呃，`) must NOT have internal commas injected
+    // between adjacent words/characters (e.g. `"继续吧。"` -> `"继，续，吧。"`, or #813
+    // `"呃，只能说有些场景还是不对。"` -> `"只能说有些场景还是不，对。"`).
     let content_atoms = atoms
         .iter()
         .filter(|a| !(a.chars().count() == 1 && a.chars().next().is_some_and(is_punct_char)))
@@ -1530,8 +2073,9 @@ fn apply_structural_post_invariants(draft: &str, atoms: &[String], reconstructed
     let draft_body = draft_terminal.map_or(draft_trim, |t| {
         draft_trim.strip_suffix(t).unwrap_or(draft_trim)
     });
-    let draft_has_internal_punct = draft_body.chars().any(is_punct_char);
-    if content_atoms <= 4 && !draft_has_internal_punct {
+    let draft_body_no_lead_filler = strip_leading_hesitation_prefix(draft_body);
+    let draft_has_internal_punct = draft_body_no_lead_filler.chars().any(is_punct_char);
+    if content_atoms <= 12 && !draft_has_internal_punct {
         let mut cleaned = String::with_capacity(text.len());
         let chars: Vec<char> = text.chars().collect();
         for (idx, &ch) in chars.iter().enumerate() {
@@ -1544,7 +2088,108 @@ fn apply_structural_post_invariants(draft: &str, atoms: &[String], reconstructed
         text = cleaned;
     }
 
+    // Guard 3: prune filler-induced orphan commas (`那数字，呃，已经很好了。` -> `那数字已经很好了。`,
+    // `...句子里的逗号，嗯，不应该存在。` -> `...句子里的逗号不应该存在。`), 1-char trailing comma
+    // splits (`...还是不，对。` -> `...还是不对。`), and pause commas immediately after short
+    // sentence-initial discourse connectors (`就是，尤其是...` -> `就是尤其是...`).
+    text = prune_short_filler_and_orphan_commas(draft_trim, &text);
+
     normalize_script_punctuation_and_spacing(&text)
+}
+
+fn strip_leading_hesitation_prefix(s: &str) -> &str {
+    let mut cur = s.trim_start();
+    for p in ["呃，", "嗯，", "啊，", "哦，", "额，", "呃,", "嗯,"] {
+        if let Some(rest) = cur.strip_prefix(p) {
+            cur = rest.trim_start();
+        }
+    }
+    cur
+}
+
+fn prune_short_filler_and_orphan_commas(draft: &str, text: &str) -> String {
+    let mut cur = text.to_string();
+
+    // 1. If `draft` had `X，呃，` / `X，嗯，` and `text` deleted the filler but kept `X，` while
+    //    either flanking clause is short (`<= 6` chars), remove that filler-artifact comma!
+    for filler in ["呃", "嗯", "额", "啊"] {
+        let pat_fullwidth = format!("，{filler}，");
+        let pat_ascii = format!(",{filler},");
+        for pat in [&pat_fullwidth, &pat_ascii] {
+            let mut search_from = 0usize;
+            while let Some(rel) = draft[search_from..].find(pat.as_str()) {
+                let pos = search_from + rel;
+                let left_tail: String = draft[..pos]
+                    .chars()
+                    .rev()
+                    .take_while(|&c| !is_punct_char(c))
+                    .take(4)
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .collect();
+                let right_head: String = draft[pos + pat.len()..]
+                    .chars()
+                    .take_while(|&c| !is_punct_char(c))
+                    .take(4)
+                    .collect();
+                let left_clause_len = draft[..pos]
+                    .chars()
+                    .rev()
+                    .take_while(|&c| !is_punct_char(c))
+                    .count();
+                let right_clause_len = draft[pos + pat.len()..]
+                    .chars()
+                    .take_while(|&c| !is_punct_char(c))
+                    .count();
+                if !left_tail.is_empty()
+                    && !right_head.is_empty()
+                    && (left_clause_len <= 6 || right_clause_len <= 6)
+                {
+                    let needle = format!("{left_tail}，{right_head}");
+                    let repl = format!("{left_tail}{right_head}");
+                    if cur.contains(&needle) {
+                        cur = cur.replacen(&needle, &repl, 1);
+                    }
+                }
+                search_from = pos + pat.len();
+            }
+        }
+    }
+
+    // 2. Remove mid-word comma leaving a 1-char CJK tail before sentence end (`不，对。` -> `不对。`)
+    //    and pause comma after sentence-initial `就是，` (`就是，尤其是...` -> `就是尤其是...`).
+    let chars: Vec<char> = cur.chars().collect();
+    let n = chars.len();
+    let mut out = String::with_capacity(cur.len());
+    let mut i = 0usize;
+    while i < n {
+        if chars[i] == '，' {
+            // 1-char CJK tail right before terminal punctuation (`不，对。`).
+            if i >= 1
+                && i + 2 < n
+                && is_cjk(chars[i - 1])
+                && is_cjk(chars[i + 1])
+                && is_sentence_boundary(chars[i + 2])
+            {
+                i += 1;
+                continue;
+            }
+            // Sentence-initial `就是，` / `但是，` before a short clause (`就是，尤其是...`,
+            // `但是，很短的...`): strip the comma when `就是` is at sentence start!
+            let at_sent_start_2 = i >= 2
+                && (i == 2 || is_sentence_boundary(chars[i - 3]))
+                && matches!(chars[i - 2], '就' | '但')
+                && chars[i - 1] == '是';
+            if at_sent_start_2 && i + 1 < n && is_cjk(chars[i + 1]) {
+                i += 1;
+                continue;
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
 }
 
 #[cfg(test)]
@@ -1611,6 +2256,37 @@ mod tests {
         assert_eq!(
             apply_structural_post_invariants(draft2, &atoms2, "比如这，个，"),
             "比如这个。"
+        );
+        // Flight-recorder #813/#818/#820: no mid-word commas (`不，对。`), no orphan commas left
+        // after deleting short-clause fillers (`那数字，呃，已经很好了。` -> `那数字已经很好了。`,
+        // `...句子里的逗号，嗯，不应该存在。` -> `...句子里的逗号不应该存在。`), and no
+        // sentence-initial `就是，` / `但是，` pause commas.
+        let draft813 = "呃，只能说有些场景还是不对。";
+        assert_eq!(
+            apply_structural_post_invariants(
+                draft813,
+                &split_edit_atoms(draft813),
+                "只能说有些场景还是不，对。"
+            ),
+            "只能说有些场景还是不对。"
+        );
+        let draft818 = "那数字，呃，已经很好了。";
+        assert_eq!(
+            apply_structural_post_invariants(
+                draft818,
+                &split_edit_atoms(draft818),
+                "那数字，已经很好了。"
+            ),
+            "那数字已经很好了。"
+        );
+        let draft820 = "就是，尤其是很短的那种句子里的逗号，嗯，不应该存在。但是，很短的中间加个语气助词。";
+        assert_eq!(
+            apply_structural_post_invariants(
+                draft820,
+                &split_edit_atoms(draft820),
+                "就是，尤其是很短的那种句子里的逗号，不应该存在。但是，很短的中间加个语气助词。"
+            ),
+            "就是尤其是很短的那种句子里的逗号不应该存在。但是很短的中间加个语气助词。"
         );
 
         let draft3 = "我在输一些短字的时候，它会加太多的标点。";
@@ -1874,6 +2550,31 @@ mod tests {
             &["ML".to_string(), "Training".to_string()],
             "ML Training"
         ));
+        // #645: pure-CJK entity (`是要`) MUST NEVER overwrite pure-ASCII (`rewrite`) or an
+        // unrelated CJK span (`没有`), while phonetically grounded CJK repairs (`受精体` ->
+        // `瘦金体`, `低信原理` -> `第一性原理`) stay allowed.
+        assert!(!is_sub_span_grounded(&["rewrite".to_string()], "是要"));
+        assert!(!is_sub_span_grounded(
+            &["rewrite".to_string(), "呃".to_string()],
+            "是要"
+        ));
+        assert!(!is_sub_span_grounded(
+            &["没".to_string(), "有".to_string()],
+            "是要"
+        ));
+        assert!(is_sub_span_grounded(
+            &["受".to_string(), "精".to_string(), "体".to_string()],
+            "瘦金体"
+        ));
+        assert!(is_sub_span_grounded(
+            &[
+                "低".to_string(),
+                "信".to_string(),
+                "原".to_string(),
+                "理".to_string()
+            ],
+            "第一性原理"
+        ));
     }
 
     #[test]
@@ -1885,6 +2586,18 @@ mod tests {
             ),
             r#"My thoughts of the candidate is a "yes". Although I have a little bit concern on the decisions that you use clickhouse, for the work, they do so"#
         );
+        // #644: dotted time/Latin abbreviations (`p.m.`, `a.m.`, `e.g.`) preserve space before
+        // words
+        assert_eq!(
+            normalize_script_punctuation_and_spacing(
+                "let's do a meeting at 3 p.m.tomorrow afternoon, no, at 4 p.m."
+            ),
+            "let's do a meeting at 3 p.m. tomorrow afternoon, no, at 4 p.m."
+        );
+        assert_eq!(
+            normalize_script_punctuation_and_spacing("Meet at 9 a.m.in U.S.A.office, e.g.Room 2."),
+            "Meet at 9 a.m. in U.S.A. office, e.g. Room 2."
+        );
         // Preserves filenames, versions, acronyms, and normal mixed Chinese punctuation
         assert_eq!(
             normalize_script_punctuation_and_spacing("检查agents.md和v0.27，再看U.S.数据。"),
@@ -1893,6 +2606,14 @@ mod tests {
         assert_eq!(
             normalize_script_punctuation_and_spacing("你再看一下debug，我不是这么说的。"),
             "你再看一下debug，我不是这么说的。"
+        );
+        // Algebraic invariant: remove accidental CJK-to-CJK spaces while preserving ASCII spacing
+        assert_eq!(
+            strip_cjk_inter_char_spaces(
+                "可能 agent 做的 越来 越离谱，但是 你 不 去 follow up 的 话，你 可能 最后 只 能 \
+                 盲从。"
+            ),
+            "可能 agent 做的越来越离谱，但是你不去 follow up 的话，你可能最后只能盲从。"
         );
     }
 }

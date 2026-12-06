@@ -316,6 +316,54 @@ public final class ChimeEngineBridge {
         return decodeResponse(chime_commit_composition(engine, sessionID))
     }
 
+    /// Synchronously re-decodes the active composing session using an external batch neural scorer
+    /// (such as `CoreMLMicroReranker` on Apple Neural Engine) to enable mid-sentence open-prefix
+    /// beam guidance and `{的, 地, 得}` grammatical polish (`RES-150 Wave 11c`).
+    public func rescoreGuided(
+        generationID: UInt64,
+        scorer: (String, [String]) -> [Float]?
+    ) -> ChimeEngineResponse? {
+        guard let engine, sessionID != 0 else { return nil }
+        final class ScorerBox {
+            let scorer: (String, [String]) -> [Float]?
+            init(_ scorer: @escaping (String, [String]) -> [Float]?) {
+                self.scorer = scorer
+            }
+        }
+        return withoutActuallyEscaping(scorer) { escapingScorer in
+            let box = ScorerBox(escapingScorer)
+            return withExtendedLifetime(box) {
+                let ctx = Unmanaged.passUnretained(box).toOpaque()
+                let rawPtr = chime_session_rescore_guided(engine, sessionID, generationID, ctx) {
+                    rawCtx, leftPtr, candsPtr, count, outScores in
+                    guard let rawCtx, let outScores, count > 0 else { return false }
+                    let holder = Unmanaged<ScorerBox>.fromOpaque(rawCtx).takeUnretainedValue()
+                    let left = leftPtr.map { String(cString: $0) } ?? ""
+                    var texts: [String] = []
+                    texts.reserveCapacity(count)
+                    if let candsPtr {
+                        for i in 0..<count {
+                            if let ptr = candsPtr[i] {
+                                texts.append(String(cString: ptr))
+                            } else {
+                                texts.append("")
+                            }
+                        }
+                    }
+                    guard let scores = holder.scorer(left, texts), scores.count == count else {
+                        return false
+                    }
+                    for i in 0..<count {
+                        outScores[i] = scores[i]
+                    }
+                    return true
+                }
+                guard let rawPtr else { return nil }
+                return decodeResponse(rawPtr)
+            }
+        }
+    }
+
     /// Invoked from `UIInputViewController.didReceiveMemoryWarning()` to trim caches & SQLite WAL.
     public func handleMemoryWarning() {
         guard let engine else { return }
@@ -336,6 +384,49 @@ public final class ChimeEngineBridge {
             defer { chime_string_free(outPtr) }
             return String(cString: outPtr)
         }
+    }
+
+    /// Extracts up to `limit` clean, high-information personal entities from Rust `voiceBiasPrompt`
+    /// (`memory:` + live terms) for `SFSpeechAudioBufferRecognitionRequest.contextualStrings`.
+    public func personalVoiceHotwords(limit: Int = 96) -> [String] {
+        guard limit > 0 else { return [] }
+        let raw = voiceBiasPrompt(surroundingText: "")
+        guard !raw.isEmpty else { return [] }
+
+        var terms: [String] = []
+        var seen = Set<String>()
+        for line in raw.split(separator: "\n", omittingEmptySubsequences: true) {
+            let trimmedLine = line.trimmingCharacters(in: .whitespaces)
+            if trimmedLine.hasPrefix("debug_dir:") || trimmedLine.hasPrefix("pack_dicts:") {
+                continue
+            }
+            let payload: String
+            if trimmedLine.hasPrefix("memory:") {
+                payload = String(trimmedLine.dropFirst("memory:".count))
+            } else {
+                payload = trimmedLine
+            }
+            for item in payload.split(separator: ",") {
+                let term = item.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !term.isEmpty else { continue }
+                let key = term.lowercased()
+                if seen.insert(key).inserted {
+                    terms.append(term)
+                    if terms.count >= limit {
+                        return terms
+                    }
+                }
+            }
+        }
+        return terms
+    }
+
+    /// Refreshes the App-Group cached hotword list used by `AppleOnDeviceSpeechEngine`.
+    @discardableResult
+    public func refreshSharedVoiceHotwords(limit: Int = 96) -> [String] {
+        let terms = personalVoiceHotwords(limit: limit)
+        VoiceHotwordsStore.save(terms)
+        return terms
     }
 
     public func clearUserHabits() {

@@ -31,7 +31,7 @@ import tempfile
 import time
 from typing import Dict, List, Tuple
 
-os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
+os.environ.setdefault("HF_HUB_DISABLE_XET", "0")
 os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
 import torch
@@ -113,6 +113,9 @@ def main() -> None:
     ap.add_argument("--real-beams-14b", type=pathlib.Path, default=pathlib.Path("/content/chime_bidir/work/real_beams_14b.json"))
     ap.add_argument("--synth-beams-14b", type=pathlib.Path, default=pathlib.Path("/content/chime_bidir/work/synth_beams_10k_14b.json"))
     ap.add_argument("--blocks-pt", type=pathlib.Path, default=pathlib.Path("/content/chime_bidir/work/expressive_blocks_12k.pt"))
+    ap.add_argument("--fallback-ios-blocks-pt", type=pathlib.Path, default=pathlib.Path("/content/work_micro/blocks_seq64.pt"))
+    ap.add_argument("--fallback-ios-vocab", type=pathlib.Path, default=pathlib.Path("/content/work_micro/vocab.json"))
+    ap.add_argument("--blocklist", type=pathlib.Path, default=pathlib.Path("/content/work_judge_v6/holdout_blocklist.json"))
     ap.add_argument("--work-dir", type=pathlib.Path, default=pathlib.Path("/content/chime_bidir"))
     ap.add_argument("--out-dir", type=pathlib.Path, default=pathlib.Path("/content/chime_bidir/out_v30_tier1_listwise"))
     ap.add_argument("--steps", type=int, default=1400)
@@ -135,11 +138,21 @@ def main() -> None:
     torch.cuda.manual_seed_all(args.seed)
     args.out_dir.mkdir(parents=True, exist_ok=True)
 
+    sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
     sys.path.insert(0, str(args.work_dir))
     from distill_v15_cached import CompactTokenizer, Qwen3Student, build_rope_cache  # type: ignore[import-not-found]
     from train_tier1_beam_dpo import seq_candidate_logprobs  # type: ignore[import-not-found]
     from train_tier1_bi12l import QatTier1Student  # type: ignore[import-not-found]
     from train_v26_pinyin_30k_and_judge4l import soup_safetensors  # type: ignore[import-not-found]
+
+    if not (args.tier1_dir / "student_fp16.safetensors").is_file():
+        import shutil
+        from huggingface_hub import hf_hub_download
+        args.tier1_dir.mkdir(parents=True, exist_ok=True)
+        for fn in ("config.json", "student_fp16.safetensors", "vocab.json"):
+            p = hf_hub_download(HF_REPO, f"tier1/soup50_bi12l_fp16/{fn}", repo_type="model")
+            shutil.copy2(p, args.tier1_dir / fn)
+        print(f"[HF Pull] fetched tier1/soup50_bi12l_fp16 -> {args.tier1_dir}", flush=True)
 
     cfg = json.loads((args.tier1_dir / "config.json").read_text("utf-8"))
     vocab_raw = json.loads((args.tier1_dir / "vocab.json").read_text("utf-8"))
@@ -149,21 +162,76 @@ def main() -> None:
     c_init = float(cfg.get("snlm_log_z", SNLM_C_DEFAULT))
     cos, sin = build_rope_cache(280, int(cfg["head_dim"]), float(cfg.get("rope_theta", 1_000_000.0)), device)
 
-    blocks = torch.load(str(args.blocks_pt), map_location="cpu", weights_only=True)
+    if args.blocks_pt.is_file():
+        blocks = torch.load(str(args.blocks_pt), map_location="cpu", weights_only=True)
+    elif args.fallback_ios_blocks_pt.is_file() and args.fallback_ios_vocab.is_file():
+        ios_raw = json.loads(args.fallback_ios_vocab.read_text("utf-8"))
+        ios_id2tok = ios_raw if isinstance(ios_raw, list) else [k for k, _ in sorted(ios_raw.items(), key=lambda kv: int(kv[1]))]
+        ios_blks = torch.load(str(args.fallback_ios_blocks_pt), map_location="cpu", weights_only=True)
+        re_rows: List[List[int]] = []
+        cap = min(len(ios_blks), 12000)
+        for row in ios_blks[:cap].tolist():
+            txt = "".join(ios_id2tok[t] for t in row if 0 <= t < len(ios_id2tok) and not ios_id2tok[t].startswith("<"))
+            enc = [0] + c_tok.encode(txt)
+            if len(enc) >= 48:
+                re_rows.append((enc + [0] * 64)[:64])
+        blocks = torch.tensor(re_rows, dtype=torch.int32)
+        print(f"[KL Anchor] retokenized {len(blocks)} clean 64-tok blocks into 36K SOUP-50 vocab", flush=True)
+    else:
+        raise FileNotFoundError(f"Neither {args.blocks_pt} nor {args.fallback_ios_blocks_pt} found")
     val_blocks = blocks[:256]
     train_blocks = blocks[256:]
-    real_raw = json.loads(args.real_beams_14b.read_text("utf-8"))
+
+    blocked_texts: set[str] = set()
+    blocked_pairs: set[str] = set()
+    if args.blocklist.is_file():
+        bl = json.loads(args.blocklist.read_text("utf-8"))
+        for t in bl.get("expected_texts", bl.get("texts", [])):
+            blocked_texts.add(str(t).strip())
+        for p in bl.get("key_text_pairs", []):
+            blocked_pairs.add(str(p).strip())
+        assert len(blocked_texts) > 0, f"Blocklist {args.blocklist} parsed 0 blocked texts!"
+
+    def _is_blocked(g: dict) -> bool:
+        cands = g.get("cands", [])
+        gi = int(g.get("gold_idx", 0))
+        if not cands or gi < 0 or gi >= len(cands):
+            return True
+        gold = str(cands[gi]).strip()
+        keys = str(g.get("keys", "")).strip()
+        if gold in blocked_texts and len(gold) >= 4:
+            return True
+        if keys and f"{keys}\t{gold}" in blocked_pairs:
+            return True
+        return any(str(c).strip() in blocked_texts and len(str(c).strip()) >= 4 for c in cands)
+
+    real_raw_all = json.loads(args.real_beams_14b.read_text("utf-8"))
+    real_raw = [g for g in real_raw_all if not _is_blocked(g)]
+    print(
+        f"[Disjoint Gate] real={len(real_raw)}/{len(real_raw_all)} "
+        f"(blocked_texts={len(blocked_texts)}, blocked_pairs={len(blocked_pairs)})",
+        flush=True,
+    )
     synth_raw = json.loads(args.synth_beams_14b.read_text("utf-8")) if args.synth_beams_14b.is_file() else []
+
+    emb_init = raw_st["model.embed_tokens.weight"].float().contiguous()
+    ref_m = Qwen3Student(raw_st, emb_init, list(range(n_layers)), cfg, None).to(device).eval()
+    for p in ref_m.parameters():
+        p.requires_grad_(False)
+    del emb_init
+
+    def ref_fwd(inp: torch.Tensor) -> torch.Tensor:
+        with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            return F.linear(ref_m(inp, cos, sin), ref_m.embed_weight.to(torch.bfloat16))
 
     def build_group_record(g: dict) -> dict | None:
         cands = g.get("cands", [])
-        t14b = g.get("t14b_lm", [])
+        t14b = g.get("t14b_lm") or g.get("teacher_lm") or []
         gi = int(g.get("gold_idx", 0))
         if len(cands) < 2 or len(t14b) < len(cands) or gi >= len(cands):
             return None
-        chan = g.get("t1_chan", [0.0] * len(cands))
-        if len(chan) < len(cands):
-            chan = [0.0] * len(cands)
+        has_chan = len(g.get("t1_chan", [])) >= len(cands)
+        chan = g.get("t1_chan", [0.0] * len(cands)) if has_chan else [0.0] * len(cands)
         t1_sc = g.get("t1_scores", [0.0] * len(cands))
         ctx_ids = [0] + (c_tok.encode(g.get("ctx", "")[-24:]) if g.get("ctx") else [])
         # Keep gold + up to 4 strongest competitors (`K <= 5`) so every beam fits cleanly on GPU.
@@ -171,6 +239,7 @@ def main() -> None:
         keep_idx = [gi] + [i for i in order if i != gi][:4]
         seqs: List[List[int]] = []
         kept_chan: List[float] = []
+        kept_t1: List[float] = []
         kept_14b: List[float] = []
         for idx in keep_idx:
             ids = (ctx_ids + c_tok.encode(cands[idx]))[:240]
@@ -178,6 +247,7 @@ def main() -> None:
                 return None
             seqs.append(ids)
             kept_chan.append(float(chan[idx]))
+            kept_t1.append(float(t1_sc[idx]) if idx < len(t1_sc) else 0.0)
             kept_14b.append(float(t14b[idx]))
         # Detect whether SOUP-50 was wrong or thin-margin (`margin < 2.5`)
         is_hard = False
@@ -188,12 +258,38 @@ def main() -> None:
             "seqs": seqs,
             "ctx_len": len(ctx_ids),
             "chan": kept_chan,
+            "t1_total": kept_t1,
+            "need_infer_chan": not has_chan,
             "t14b": kept_14b,
             "gold_idx": 0,  # Always index 0 in `keep_idx`!
             "is_hard": is_hard,
         }
 
     real_groups = [r for g in real_raw if (r := build_group_record(g)) is not None]
+    # Recover exact Route-A channel score `chan = t1_total - ref_lm` whenever `t1_chan` wasn't logged separately!
+    need_chan_groups = [r for r in real_groups if r["need_infer_chan"]]
+    if need_chan_groups:
+        with torch.no_grad():
+            for st_i in range(0, len(need_chan_groups), 64):
+                batch = need_chan_groups[st_i : st_i + 64]
+                all_seqs: List[List[int]] = []
+                all_cl: List[int] = []
+                lens: List[int] = []
+                for g in batch:
+                    all_seqs.extend(g["seqs"])
+                    all_cl.extend([g["ctx_len"]] * len(g["seqs"]))
+                    lens.append(len(g["seqs"]))
+                sc, _ = seq_candidate_logprobs(ref_fwd, all_seqs, all_cl, 0, device)
+                off = 0
+                for g, k in zip(batch, lens):
+                    ref_lm = sc[off : off + k].float().cpu().tolist()
+                    off += k
+                    raw_ch = [g["t1_total"][j] - ref_lm[j] for j in range(k)]
+                    mx = max(raw_ch)
+                    g["chan"] = [max(-12.0, min(0.0, c - mx)) for c in raw_ch]
+                    g["need_infer_chan"] = False
+        print(f"[Channel Recovery] inferred exact SOUP-50 channel scores for {len(need_chan_groups)} groups", flush=True)
+
     synth_groups = [r for g in synth_raw if (r := build_group_record(g)) is not None]
     rng.shuffle(real_groups)
     val_groups = real_groups[:600]
@@ -207,16 +303,7 @@ def main() -> None:
         flush=True,
     )
 
-    emb_init = raw_st["model.embed_tokens.weight"].float().contiguous()
-    ref_m = Qwen3Student(raw_st, emb_init, list(range(n_layers)), cfg, None).to(device).eval()
-    for p in ref_m.parameters():
-        p.requires_grad_(False)
-    del emb_init
     pol_m = QatTier1Student(raw_st, list(range(n_layers)), cfg, qat_bits=4).to(device)
-
-    def ref_fwd(inp: torch.Tensor) -> torch.Tensor:
-        with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16):
-            return F.linear(ref_m(inp, cos, sin), ref_m.embed_weight.to(torch.bfloat16))
 
     def pol_fwd(inp: torch.Tensor, qat_on: bool) -> torch.Tensor:
         with torch.amp.autocast("cuda", dtype=torch.bfloat16):

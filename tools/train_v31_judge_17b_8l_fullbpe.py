@@ -31,7 +31,7 @@ import tempfile
 import time
 from typing import Dict, List, Set, Tuple
 
-os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
+os.environ.setdefault("HF_HUB_DISABLE_XET", "0")
 os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
 import torch
@@ -333,10 +333,115 @@ def run_local_smoke_test() -> None:
     print(f"[V31_JUDGE_17B_8L_SMOKE_OK] loss={loss.item():.4f}", flush=True)
 
 
+def score_raw_beams_with_14b(
+    jsonl_path: pathlib.Path,
+    cache_path: pathlib.Path,
+    device: torch.device,
+    teacher_id: str = "Qwen/Qwen3-14B-Base",
+    batch_size: int = 32,
+) -> List[dict]:
+    """Score raw `chime bench --dump-cands` JSONL with `Qwen3-14B-Base` and cache to JSON."""
+    if cache_path.is_file():
+        return json.loads(cache_path.read_text(encoding="utf-8"))
+
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+
+    rows = [json.loads(ln) for ln in jsonl_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    usable: List[dict] = []
+    flat_inputs: List[Tuple[int, int, str, str]] = []
+    for r in rows:
+        cands_raw = r.get("cands", [])[:5]
+        expected = set(r.get("expected", []))
+        if len(cands_raw) < 2 or not expected:
+            continue
+        texts = [str(c["text"]) for c in cands_raw]
+        scores = [float(c["score"]) for c in cands_raw]
+        gold_idx = next((i for i, t in enumerate(texts) if t in expected), -1)
+        if gold_idx < 0:
+            continue
+        ctx = str(r.get("left_ctx", ""))
+        gi = len(usable)
+        usable.append(
+            {
+                "ctx": ctx,
+                "keys": str(r.get("keys", "")),
+                "cands": texts,
+                "t1_scores": scores,
+                "gold_idx": gold_idx,
+                "teacher_lm": [0.0] * len(texts),
+            }
+        )
+        for ci, ct in enumerate(texts):
+            flat_inputs.append((gi, ci, ctx, ct))
+
+    print(
+        f"[14B Teacher Scoring] usable_beams={len(usable)}/{len(rows)} candidates={len(flat_inputs)} teacher={teacher_id}",
+        flush=True,
+    )
+    t_tok = AutoTokenizer.from_pretrained(teacher_id, trust_remote_code=True)
+    t_mod = AutoModelForCausalLM.from_pretrained(teacher_id, dtype=torch.bfloat16, trust_remote_code=True).to(device)
+    t_mod.eval()
+    pad_id = int(t_tok.eos_token_id if t_tok.eos_token_id is not None else 151643)
+
+    t0 = time.perf_counter()
+    with torch.no_grad():
+        for start in range(0, len(flat_inputs), batch_size):
+            chunk = flat_inputs[start : start + batch_size]
+            seq_list: List[List[int]] = []
+            cand_starts: List[int] = []
+            for _, _, ctx, ct in chunk:
+                ctx_ids = t_tok.encode(ctx, add_special_tokens=False) if ctx else []
+                cand_ids = t_tok.encode(ct, add_special_tokens=False)
+                if not cand_ids:
+                    cand_ids = [pad_id]
+                seq = [pad_id] + ctx_ids[-32:] + cand_ids
+                cand_starts.append(1 + len(ctx_ids[-32:]))
+                seq_list.append(seq)
+            max_l = max(len(s) for s in seq_list)
+            inp = torch.full((len(seq_list), max_l), pad_id, dtype=torch.long, device=device)
+            am = torch.zeros((len(seq_list), max_l), dtype=torch.long, device=device)
+            for bi, s in enumerate(seq_list):
+                inp[bi, : len(s)] = torch.tensor(s, dtype=torch.long, device=device)
+                am[bi, : len(s)] = 1
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                logits = t_mod(input_ids=inp, attention_mask=am, use_cache=False).logits
+            logp = F.log_softmax(logits[:, :-1, :].float(), dim=-1)
+            tgt = inp[:, 1:]
+            tok_lp = logp.gather(-1, tgt.unsqueeze(-1)).squeeze(-1)
+            for bi, (gi, ci, _, _) in enumerate(chunk):
+                s_len = len(seq_list[bi])
+                c0 = max(1, cand_starts[bi])
+                val = float(tok_lp[bi, c0 - 1 : s_len - 1].sum().item())
+                usable[gi]["teacher_lm"][ci] = val
+            if (start // batch_size) % 200 == 0 and start > 0:
+                print(
+                    f"  [14B Score] {start}/{len(flat_inputs)} ({time.perf_counter() - t0:.1f}s)",
+                    flush=True,
+                )
+
+    for g in usable:
+        t1 = g["t1_scores"]
+        t1_max = max(t1)
+        t1_rel = [max(-12.0, min(0.0, s - t1_max)) for s in t1]
+        tlm = g["teacher_lm"]
+        tlm_max = max(tlm)
+        tlm_rel = [max(-12.0, min(0.0, s - tlm_max)) for s in tlm]
+        g["teacher_fused"] = [0.35 * a + 0.65 * b for a, b in zip(t1_rel, tlm_rel)]
+
+    del t_mod
+    gc.collect()
+    torch.cuda.empty_cache()
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    cache_path.write_text(json.dumps(usable, ensure_ascii=False), encoding="utf-8")
+    print(f"[14B Score DONE] cached {len(usable)} scored beams -> {cache_path} ({time.perf_counter() - t0:.1f}s)", flush=True)
+    return usable
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--work-dir", type=pathlib.Path, default=pathlib.Path("/content/chime_bidir/work"))
     ap.add_argument("--out-dir", type=pathlib.Path, default=pathlib.Path("/content/chime_bidir/out_v31_judge_17b_8l"))
+    ap.add_argument("--raw-beam-jsonl", type=pathlib.Path, default=None, help="Optional raw `chime bench --dump-cands` JSONL to score on-Colab with Qwen3-14B-Base")
     ap.add_argument("--steps", type=int, default=3000)
     ap.add_argument("--batch-size", type=int, default=32)
     ap.add_argument("--lr", type=float, default=4e-5)
@@ -356,12 +461,18 @@ def main() -> None:
     rng = random.Random(args.seed)
     torch.manual_seed(args.seed)
     torch.cuda.manual_seed_all(args.seed)
+    args.work_dir.mkdir(parents=True, exist_ok=True)
     args.out_dir.mkdir(parents=True, exist_ok=True)
 
     # 1. Load datasets + strictly filter out ANY overlap with test_holdout.tsv / tail500
     blocked_texts, blocked_pairs = load_blocklist(args.work_dir / "holdout_blocklist.json")
-    real_all = json.loads((args.work_dir / "real_beams_14b.json").read_text(encoding="utf-8"))
-    synth_all = json.loads((args.work_dir / "synth_beams_10k_14b.json").read_text(encoding="utf-8"))
+    real_cache = args.work_dir / "real_beams_14b.json"
+    if args.raw_beam_jsonl is not None and args.raw_beam_jsonl.is_file():
+        real_all = score_raw_beams_with_14b(args.raw_beam_jsonl, real_cache, device=device)
+    else:
+        real_all = json.loads(real_cache.read_text(encoding="utf-8"))
+    synth_path = args.work_dir / "synth_beams_10k_14b.json"
+    synth_all = json.loads(synth_path.read_text(encoding="utf-8")) if synth_path.is_file() else []
 
     real_clean = [g for g in real_all if len(g.get("cands", [])) >= 2 and not is_contaminated(g, blocked_texts, blocked_pairs)]
     synth_clean = [g for g in synth_all if len(g.get("cands", [])) >= 2 and not is_contaminated(g, blocked_texts, blocked_pairs)]

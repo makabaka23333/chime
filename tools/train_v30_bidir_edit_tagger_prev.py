@@ -192,6 +192,49 @@ class BidirEditTaggerV6(nn.Module):
         path.parent.mkdir(parents=True, exist_ok=True)
         save_file(sd, str(path))
 
+    def load_from_v3_safetensors(self, path: pathlib.Path, device: torch.device) -> int:
+        """Warm-starts all 84 backbone + head tensors from production `v3` FP16 checkpoint."""
+        sd = load_file(str(path), device=str(device))
+        loaded = 0
+        with torch.no_grad():
+            if "model.embed_tokens.weight" in sd:
+                self.embed_weight.copy_(sd["model.embed_tokens.weight"].float())
+                loaded += 1
+            if "model.norm.weight" in sd:
+                self.norm_w.copy_(sd["model.norm.weight"].float())
+                loaded += 1
+            for i, layer in enumerate(self.layers):
+                p = f"model.layers.{i}"
+                mapping = [
+                    (f"{p}.input_layernorm.weight", layer.in_norm),
+                    (f"{p}.self_attn.q_proj.weight", layer.q_proj.weight),
+                    (f"{p}.self_attn.k_proj.weight", layer.k_proj.weight),
+                    (f"{p}.self_attn.v_proj.weight", layer.v_proj.weight),
+                    (f"{p}.self_attn.o_proj.weight", layer.o_proj.weight),
+                    (f"{p}.self_attn.q_norm.weight", layer.q_norm),
+                    (f"{p}.self_attn.k_norm.weight", layer.k_norm),
+                    (f"{p}.post_attention_layernorm.weight", layer.post_norm),
+                    (f"{p}.mlp.gate_proj.weight", layer.gate_proj.weight),
+                    (f"{p}.mlp.up_proj.weight", layer.up_proj.weight),
+                    (f"{p}.mlp.down_proj.weight", layer.down_proj.weight),
+                ]
+                for k, param in mapping:
+                    if k in sd:
+                        param.copy_(sd[k].float())
+                        loaded += 1
+            for prefix, mod in [
+                ("action_head", self.action_head),
+                ("punct_head", self.punct_head),
+                ("ent_q", self.ent_q),
+                ("ent_k", self.ent_k),
+                ("utt_head", self.utt_head),
+            ]:
+                sub = {k[len(prefix) + 1 :]: v.float() for k, v in sd.items() if k.startswith(f"{prefix}.")}
+                if sub:
+                    mod.load_state_dict(sub, strict=True)
+                    loaded += len(sub)
+        return loaded
+
 
 def encode_v6_item(
     encode_fn,
@@ -431,6 +474,9 @@ def main() -> None:
     ap.add_argument("--steps", type=int, default=3400)
     ap.add_argument("--batch-size", type=int, default=32)
     ap.add_argument("--lr", type=float, default=6e-5)
+    ap.add_argument("--null-ptr-weight", type=float, default=0.35, help="Weight on NULL entity pointer loss (0.08 recommended for v3 warm-start)")
+    ap.add_argument("--warm-start-v3", action="store_true", help="Warm-start all 84 tensors from production 16/16 v3 FP16 checkpoint")
+    ap.add_argument("--hf-subdir", type=str, default="voice/edit_tagger_v6_prev_null_bpe6l_q4_bf16")
     ap.add_argument("--seed", type=int, default=20261306)
     ap.add_argument("--smoke-test", action="store_true")
     args = ap.parse_args()
@@ -590,6 +636,19 @@ def main() -> None:
     gc.collect()
     torch.cuda.empty_cache()
 
+    if args.warm_start_v3:
+        from huggingface_hub import hf_hub_download
+        v3_path = pathlib.Path(
+            hf_hub_download(
+                HF_REPO,
+                "voice/edit_tagger_v3_bpe6l_q4_fp16/edit_tagger_fp16.safetensors",
+                repo_type="model",
+            )
+        )
+        n_loaded = model.load_from_v3_safetensors(v3_path, device=device)
+        print(f"[Warm-Start v3] loaded {n_loaded}/84 tensors from production v3 FP16 checkpoint (null_ptr_w={args.null_ptr_weight})", flush=True)
+        assert n_loaded == 84, f"Expected 84 tensors from v3 checkpoint, got {n_loaded}"
+
     bos_id = int(q_tok.bos_token_id if q_tok.bos_token_id is not None else 151643)
     enc_cache: Dict[str, List[int]] = {}
 
@@ -736,7 +795,7 @@ def main() -> None:
         null_m = ptr_y_flat == 0
         l_ptr_pos = F.cross_entropy(ptr_flat[pos_m], ptr_y_flat[pos_m]) if pos_m.any() else l_act * 0.0
         l_ptr_null = F.cross_entropy(ptr_flat[null_m], ptr_y_flat[null_m]) if null_m.any() else l_act * 0.0
-        l_ptr = l_ptr_pos + 0.35 * l_ptr_null
+        l_ptr = l_ptr_pos + args.null_ptr_weight * l_ptr_null
         l_utt = F.cross_entropy(utt_lg.float(), utt_y)
         loss = l_act + 0.45 * l_pnc + 1.20 * l_ptr + 0.65 * l_utt
         assert torch.isfinite(loss).item(), f"Non-finite loss at step {step}"
@@ -773,7 +832,7 @@ def main() -> None:
     q_tok.save_pretrained(str(args.out_dir))
     for fn in ("edit_tagger_v6_bf16.safetensors", "config.json", "vocab.json", "merges.txt", "tokenizer_config.json"):
         if (args.out_dir / fn).is_file():
-            hf_push(args.out_dir / fn, f"voice/edit_tagger_v6_prev_null_bpe6l_q4_bf16/{fn}")
+            hf_push(args.out_dir / fn, f"{args.hf_subdir}/{fn}")
 
     print(
         f"V30_BIDIR_EDIT_TAGGER_V6_DONE q4_act={a_acc:.2f}% ptr={p_acc:.2f}% utt={u_acc:.2f}% "

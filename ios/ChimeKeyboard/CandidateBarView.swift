@@ -6,6 +6,7 @@ import UIKit
 final class CandidateBarView: UIView {
     var onSelectCandidate: ((Int) -> Void)?
     var onAcceptGhost: (() -> Void)?
+    var onInsertQuickPunctuation: ((String) -> Void)?
     var onToggleExpandGrid: (() -> Void)?
     var onToggleEnglish: (() -> Void)?
     var onTogglePunctuation: (() -> Void)?
@@ -18,6 +19,14 @@ final class CandidateBarView: UIView {
     private let candidateStack = UIStackView()
     private let rightAccessoryStack = UIStackView()
     private let composingGhostChip = UIButton(type: .system)
+
+    // Post-commit zero-switch smart punctuation + mobile Tab continuation bar (Wave 12b)
+    private let postCommitStack = UIStackView()
+    private var postCommitPunctButtons: [UIButton] = []
+    private let postCommitGhostButton = UIButton(type: .system)
+    private let postCommitMicButton = UIButton(type: .system)
+    private var currentPostCommitPuncts: [String] = []
+    private var lastShowingPostCommit: Bool = false
 
     // Idle quick toolbar (shown when not composing)
     private let toolbarStack = UIStackView()
@@ -157,27 +166,67 @@ final class CandidateBarView: UIView {
         let spacer = UIView()
         spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
 
-        let micConfig = UIImage.SymbolConfiguration(pointSize: 16, weight: .medium)
-        micButton.setImage(UIImage(systemName: "mic.fill", withConfiguration: micConfig), for: .normal)
-        micButton.accessibilityLabel = "离线语音听写"
+        let micConfig = UIImage.SymbolConfiguration(pointSize: 13.5, weight: .semibold)
+        var micCfg = UIButton.Configuration.plain()
+        micCfg.image = UIImage(systemName: "waveform", withConfiguration: micConfig)
+        micCfg.title = "语音"
+        micCfg.imagePadding = 4
+        micCfg.contentInsets = NSDirectionalEdgeInsets(top: 5, leading: 10, bottom: 5, trailing: 11)
+        micCfg.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { incoming in
+            var out = incoming
+            out.font = .systemFont(ofSize: 13, weight: .semibold)
+            return out
+        }
+        micButton.configuration = micCfg
+        micButton.layer.cornerRadius = 14
+        micButton.accessibilityLabel = "Chime 离线语音听写"
         micButton.addTarget(self, action: #selector(handleMicTap), for: .touchUpInside)
 
-        let dismissConfig = UIImage.SymbolConfiguration(pointSize: 15, weight: .medium)
-        dismissButton.setImage(
-            UIImage(systemName: "keyboard.chevron.compact.down", withConfiguration: dismissConfig),
-            for: .normal
-        )
-        dismissButton.accessibilityLabel = "收起键盘"
-        dismissButton.addTarget(self, action: #selector(handleDismissTap), for: .touchUpInside)
-
-        toolbarStack.addArrangedSubview(modeButton)
-        toolbarStack.addArrangedSubview(punctButton)
-        toolbarStack.addArrangedSubview(schemeBadge)
+        // Minimalist native idle strip: no duplicate `[中]` / `[全拼]` / `[。，]` clutter.
         toolbarStack.addArrangedSubview(hintLabel)
-        toolbarStack.addArrangedSubview(spacer)
         toolbarStack.addArrangedSubview(ghostButton)
+        toolbarStack.addArrangedSubview(spacer)
         toolbarStack.addArrangedSubview(micButton)
-        toolbarStack.addArrangedSubview(dismissButton)
+
+        // Post-commit smart punctuation + mobile Tab continuation bar (calm, borderless native style).
+        postCommitStack.translatesAutoresizingMaskIntoConstraints = false
+        postCommitStack.axis = .horizontal
+        postCommitStack.alignment = .center
+        postCommitStack.spacing = 4
+        postCommitStack.isHidden = true
+        addSubview(postCommitStack)
+
+        for idx in 0..<5 {
+            let btn = UIButton(type: .system)
+            btn.tag = idx
+            btn.titleLabel?.font = .systemFont(ofSize: 18, weight: idx == 0 ? .semibold : .regular)
+            btn.layer.cornerRadius = 8
+            btn.widthAnchor.constraint(greaterThanOrEqualToConstant: idx == 0 ? 38 : 32).isActive = true
+            btn.heightAnchor.constraint(equalToConstant: 32).isActive = true
+            btn.addTarget(self, action: #selector(handleQuickPunctTap(_:)), for: .touchUpInside)
+            postCommitPunctButtons.append(btn)
+            postCommitStack.addArrangedSubview(btn)
+        }
+
+        let postCommitSpacer = UIView()
+        postCommitSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        postCommitStack.addArrangedSubview(postCommitSpacer)
+
+        var pcGhostCfg = UIButton.Configuration.plain()
+        pcGhostCfg.contentInsets = NSDirectionalEdgeInsets(top: 5, leading: 10, bottom: 5, trailing: 10)
+        pcGhostCfg.titleLineBreakMode = .byTruncatingTail
+        postCommitGhostButton.configuration = pcGhostCfg
+        postCommitGhostButton.titleLabel?.font = .systemFont(ofSize: 14, weight: .semibold)
+        postCommitGhostButton.layer.cornerRadius = 10
+        postCommitGhostButton.isHidden = true
+        postCommitGhostButton.addTarget(self, action: #selector(handleGhostTap), for: .touchUpInside)
+        postCommitStack.addArrangedSubview(postCommitGhostButton)
+
+        postCommitMicButton.configuration = micCfg
+        postCommitMicButton.layer.cornerRadius = 14
+        postCommitMicButton.accessibilityLabel = "Chime 离线语音听写"
+        postCommitMicButton.addTarget(self, action: #selector(handleMicTap), for: .touchUpInside)
+        postCommitStack.addArrangedSubview(postCommitMicButton)
 
         rightAccessoryStack.translatesAutoresizingMaskIntoConstraints = false
         rightAccessoryStack.axis = .horizontal
@@ -232,9 +281,15 @@ final class CandidateBarView: UIView {
             toolbarStack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
             toolbarStack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
 
-            ghostButton.widthAnchor.constraint(lessThanOrEqualToConstant: 168),
-            micButton.widthAnchor.constraint(equalToConstant: 34),
-            dismissButton.widthAnchor.constraint(equalToConstant: 34),
+            postCommitStack.topAnchor.constraint(equalTo: topAnchor, constant: 4),
+            postCommitStack.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -4),
+            postCommitStack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
+            postCommitStack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
+
+            ghostButton.widthAnchor.constraint(lessThanOrEqualToConstant: 196),
+            postCommitGhostButton.widthAnchor.constraint(lessThanOrEqualToConstant: 132),
+            micButton.heightAnchor.constraint(equalToConstant: 28),
+            postCommitMicButton.heightAnchor.constraint(equalToConstant: 28),
         ])
     }
 
@@ -256,7 +311,8 @@ final class CandidateBarView: UIView {
         settings: ChimeSharedSettings,
         isSecureEntry: Bool,
         isGridExpanded: Bool,
-        hasFullAccess: Bool = true
+        hasFullAccess: Bool = true,
+        postCommitPunctuations: [String] = []
     ) {
         self.isSecureEntry = isSecureEntry
         self.voiceEnabled = settings.voiceEnabled
@@ -282,9 +338,12 @@ final class CandidateBarView: UIView {
         let effectiveGhost = (!rawGhost.isEmpty && !isSecureEntry) ? rawGhost : ""
 
         let isComposing = !response.preeditText.isEmpty || !primaryCandidates.isEmpty
-        if lastIsComposing != isComposing {
+        let showPostCommit = !isComposing && !isSecureEntry && !postCommitPunctuations.isEmpty && hintLabel.isHidden
+        if lastIsComposing != isComposing || lastShowingPostCommit != showPostCommit {
             lastIsComposing = isComposing
-            toolbarStack.isHidden = isComposing
+            lastShowingPostCommit = showPostCommit
+            toolbarStack.isHidden = isComposing || showPostCommit
+            postCommitStack.isHidden = !showPostCommit
             preeditLabel.isHidden = !isComposing
             scrollView.isHidden = !isComposing
             rightAccessoryStack.isHidden = !isComposing
@@ -317,20 +376,45 @@ final class CandidateBarView: UIView {
                 lastSchemeName = schemeName
                 schemeBadge.text = schemeName
             }
-            // Show mic in non-password fields when voice is enabled OR when Full Access is off
-            // (so tapping it clearly guides the user to enable Allow Full Access instead of vanishing).
-            let hideMic = isSecureEntry || (hasFullAccess && !settings.voiceEnabled)
+            // Always show mic in non-password fields so offline voice is always 1-tap discoverable
+            // (blue when enabled + Full Access; muted when Full Access or voice setup is needed).
+            let hideMic = isSecureEntry
             if micButton.isHidden != hideMic {
                 micButton.isHidden = hideMic
             }
-            micButton.tintColor = hasFullAccess ? .systemBlue : .secondaryLabel
+            if postCommitMicButton.isHidden != hideMic {
+                postCommitMicButton.isHidden = hideMic
+            }
+            let voiceReady = hasFullAccess && settings.voiceEnabled
+            let isDark = traitCollection.userInterfaceStyle == .dark
+            let readyBg = UIColor.systemBlue.withAlphaComponent(isDark ? 0.28 : 0.12)
+            let mutedBg = isDark ? UIColor.white.withAlphaComponent(0.10) : UIColor.black.withAlphaComponent(0.06)
+            for btn in [micButton, postCommitMicButton] {
+                btn.tintColor = voiceReady ? .systemBlue : .secondaryLabel
+                btn.backgroundColor = voiceReady ? readyBg : mutedBg
+            }
             if lastGhostText != effectiveGhost {
                 lastGhostText = effectiveGhost
                 if !effectiveGhost.isEmpty {
-                    ghostButton.setTitle("⇥ \(effectiveGhost)", for: .normal)
+                    let chipTitle = "⇥ \(effectiveGhost)"
+                    ghostButton.setTitle(chipTitle, for: .normal)
                     ghostButton.isHidden = false
+                    postCommitGhostButton.setTitle(chipTitle, for: .normal)
+                    postCommitGhostButton.isHidden = false
                 } else {
                     ghostButton.isHidden = true
+                    postCommitGhostButton.isHidden = true
+                }
+            }
+            if showPostCommit && currentPostCommitPuncts != postCommitPunctuations {
+                currentPostCommitPuncts = postCommitPunctuations
+                for (idx, btn) in postCommitPunctButtons.enumerated() {
+                    if idx < postCommitPunctuations.count {
+                        btn.setTitle(postCommitPunctuations[idx], for: .normal)
+                        btn.isHidden = false
+                    } else {
+                        btn.isHidden = true
+                    }
                 }
             }
             currentCandidates = []
@@ -438,15 +522,23 @@ final class CandidateBarView: UIView {
             btn.setTitleColor(fg, for: .normal)
         }
         let ghostBg = UIColor.systemBlue.withAlphaComponent(isDark ? 0.28 : 0.14)
-        for chip in [ghostButton, composingGhostChip] {
+        for chip in [ghostButton, composingGhostChip, postCommitGhostButton] {
             chip.backgroundColor = ghostBg
             chip.setTitleColor(.systemBlue, for: .normal)
+        }
+        for (idx, btn) in postCommitPunctButtons.enumerated() {
+            if idx == 0 {
+                btn.backgroundColor = ghostBg
+                btn.setTitleColor(.systemBlue, for: .normal)
+            } else {
+                btn.backgroundColor = .clear
+                btn.setTitleColor(fg, for: .normal)
+            }
         }
 
         preeditLabel.textColor = isDark ? UIColor.lightGray : UIColor.secondaryLabel
         schemeBadge.textColor = isDark ? UIColor.lightGray : UIColor.secondaryLabel
         hintLabel.textColor = .systemOrange
-        micButton.tintColor = .systemBlue
         expandButton.tintColor = fg
         dismissButton.tintColor = fg
         if !currentCandidates.isEmpty {
@@ -456,6 +548,12 @@ final class CandidateBarView: UIView {
 
     @objc private func handleCandidateTap(_ sender: UIButton) {
         onSelectCandidate?(sender.tag)
+    }
+
+    @objc private func handleQuickPunctTap(_ sender: UIButton) {
+        let idx = sender.tag
+        guard idx >= 0, idx < currentPostCommitPuncts.count else { return }
+        onInsertQuickPunctuation?(currentPostCommitPuncts[idx])
     }
 
     @objc private func handleGhostTap() {

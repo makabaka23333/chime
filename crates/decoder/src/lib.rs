@@ -777,6 +777,13 @@ impl LatticeDecoder {
 
                     let clitic_bonus =
                         prosodic_clitic_cohesion(last_word, &edge.surface, st.kind, edge.kind);
+                    let adjacent_en_split_pen = if st.last_is_english && edge.is_english {
+                        // Never fracture one unbroken ASCII word into space-separated fragments
+                        // (`Ch rome`, `act ion`, `mile stone`, `Ins ights`, GitHub #40).
+                        -3.8
+                    } else {
+                        0.0
+                    };
                     let boundary_cost = if clitic_bonus > 0.0 {
                         0.0
                     } else if edge_is_affix || is_grammatical_affix(last_word) {
@@ -805,7 +812,8 @@ impl LatticeDecoder {
                         last_is_english: edge.is_english,
                         score: st.score + edge.score + direct_bg.max(skip_bg) + tg - boundary_cost
                             + clitic_bonus
-                            + syntax_pen,
+                            + syntax_pen
+                            + adjacent_en_split_pen,
                         kind: next_kind,
                         edge_count: st.edge_count.saturating_add(1),
                         max_word_chars: st.max_word_chars.max(edge_chars),
@@ -943,19 +951,26 @@ impl LatticeDecoder {
                 !(is_single_syllable_input && !st.last_is_english && st.text.chars().count() > 1)
             })
             .map(|st| {
-                // Single-syllable inputs already received a safely clamped `user_bonus` on their
-                // lattice edge; never apply `score_boost` a second time here (which would inflate
-                // habit gaps past `score_margin` and starve Stage-2 neural reranking).
-                let user_delta = if st.text.chars().count() == 1 || is_single_syllable_input {
-                    0.0
-                } else {
-                    user_store.score_boost(
-                        raw_input,
-                        &st.text,
-                        ctx.app_bundle_id,
-                        ctx.now_epoch_secs,
-                    )
-                };
+                // Single-syllable inputs and single-edge full-span words (`st.edge_count <= 1`,
+                // e.g. `nihao` -> `你好`) already received their safely clamped `user_bonus`
+                // (`[-1.5, 2.2]`) on the lattice edge. Never apply `score_boost` a second time
+                // here — double-applying an unclamped negative penalty caused a single rejection
+                // to banish the rejected word out of all candidate pages (GitHub #49).
+                // Multi-edge composed paths (`st.edge_count >= 2`) only receive a bounded delta.
+                let user_delta =
+                    if st.text.chars().count() == 1 || is_single_syllable_input || st.edge_count <= 1
+                    {
+                        0.0
+                    } else {
+                        user_store
+                            .score_boost(
+                                raw_input,
+                                &st.text,
+                                ctx.app_bundle_id,
+                                ctx.now_epoch_secs,
+                            )
+                            .clamp(-1.25, 2.20)
+                    };
                 // Demote rare single characters (`哏`, `艮`, `揯`) below top everyday 2-character
                 // words (`根据`, `根本`) ONLY when `left_context` is empty! With surrounding
                 // context (`玉` + `gui`), all homophone single characters must enter Stage-2 on
@@ -1129,6 +1144,85 @@ impl LatticeDecoder {
         full_candidates.sort_by(|a, b| b.score.total_cmp(&a.score));
         full_candidates.truncate(36);
 
+        // Soft 1-bit nasal-fuzzy noisy-channel fallback (`in<->ing`, `en<->eng`): when standard
+        // Pinyin (fuzzy OFF) yields only low per-syllable exact likelihood (`< -3.05` nats/syl),
+        // probe single-syllable nasal slips with a fixed channel penalty (`-1.85`) so normal exact
+        // words pay zero latency and are never hijacked.
+        if ctx.scheme == ShuangpinScheme::Full
+            && !ctx.fuzzy.in_ing
+            && !ctx.fuzzy.en_eng
+            && !is_single_syllable_input
+            && (5..=18).contains(&lower_all.len())
+            && lower_all.bytes().all(|b| b.is_ascii_lowercase())
+        {
+            let best_exact_score = full_candidates
+                .iter()
+                .find(|c| c.kind == MatchKind::Exact)
+                .map_or(f32::NEG_INFINITY, |c| c.score);
+            if let Some(exact_syls) = extract_greedy_syllables(&lower_all, ShuangpinScheme::Full)
+                && (2..=6).contains(&exact_syls.len())
+            {
+                #[allow(clippy::cast_precision_loss)]
+                let per_syl_lp = best_exact_score / (exact_syls.len() as f32);
+                if per_syl_lp < -3.05 {
+                    let mut soft_fuzzy = ctx.fuzzy;
+                    soft_fuzzy.in_ing = true;
+                    soft_fuzzy.en_eng = true;
+                    let soft_ctx = DecodeContext {
+                        fuzzy: soft_fuzzy,
+                        ..*ctx
+                    };
+                    let mut rescued: Vec<Candidate> = Vec::new();
+                    for (alt_syls, fz_pen) in
+                        expand_fuzzy_prefix_queries(&exact_syls, &soft_ctx.fuzzy)
+                    {
+                        if alt_syls == exact_syls {
+                            continue;
+                        }
+                        for entry in lexicon.lookup_exact(&alt_syls) {
+                            let s = entry.log_prob - 1.85 - fz_pen;
+                            if !full_candidates.iter().any(|c| c.text == entry.surface)
+                                && !rescued.iter().any(|c| c.text == entry.surface)
+                            {
+                                rescued.push(Candidate {
+                                    text: entry.surface.clone(),
+                                    score: s,
+                                    kind: MatchKind::TypoCorrected,
+                                    consumed_bytes: n,
+                                });
+                            }
+                        }
+                        if (3..=5).contains(&alt_syls.len()) {
+                            for mid in 1..alt_syls.len() {
+                                let left_hits = lexicon.lookup_exact(&alt_syls[..mid]);
+                                let right_hits = lexicon.lookup_exact(&alt_syls[mid..]);
+                                if let (Some(l), Some(r)) = (left_hits.first(), right_hits.first())
+                                {
+                                    let combined = format!("{}{}", l.surface, r.surface);
+                                    let s = l.log_prob + r.log_prob - 2.35 - fz_pen;
+                                    if !full_candidates.iter().any(|c| c.text == combined)
+                                        && !rescued.iter().any(|c| c.text == combined)
+                                    {
+                                        rescued.push(Candidate {
+                                            text: combined,
+                                            score: s,
+                                            kind: MatchKind::TypoCorrected,
+                                            consumed_bytes: n,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if !rescued.is_empty() {
+                        full_candidates.extend(rescued);
+                        full_candidates.sort_by(|a, b| b.score.total_cmp(&a.score));
+                        full_candidates.truncate(36);
+                    }
+                }
+            }
+        }
+
         let has_final_reranker = self
             .reranker
             .as_ref()
@@ -1204,7 +1298,12 @@ impl LatticeDecoder {
 
         if has_explicit_feminine_antecedent(ctx.left_context) {
             promote_or_synthesize_pronoun_twin(&mut full_candidates, n, '他', '她', 0.35);
-        } else if !has_feminine_or_neuter_cue(ctx.left_context) {
+        } else if (!has_left_ctx || !has_final_reranker)
+            && !has_feminine_or_neuter_cue(ctx.left_context)
+        {
+            // Only apply unmarked pronoun symmetry when there is no context or no contextual
+            // neural LM; when a neural LM has already scored `left_context`, let it resolve
+            // `他`/`她`/`它` across all antecedents without heuristic overrides.
             apply_unmarked_pronoun_symmetry(&mut full_candidates, n);
         }
 
@@ -1605,9 +1704,14 @@ impl LatticeDecoder {
                     // word is neither a tech term nor proper-cased!
                     if is_generic_lower {
                         if ctx.scheme != ShuangpinScheme::Full {
-                            continue;
-                        }
-                        if !(start == 0 && end == n)
+                            // Suppress internal generic English fragments from tearing apart
+                            // Shuangpin pairs, while allowing whole-input English words (`>= 5`
+                            // chars, e.g. `action`, `chrome`, `milestone`, `insights`, #40) to
+                            // stay intact instead of splitting into `act ion` / `Ch rome`.
+                            if !(start == 0 && end == n && (end - start) >= 5) {
+                                continue;
+                            }
+                        } else if !(start == 0 && end == n)
                             && (full_is_canonical
                                 || (end - start) < 5
                                 || chime_phonetics::can_segment_exact(lower_sub))
@@ -1636,10 +1740,20 @@ impl LatticeDecoder {
                         } else {
                             0.0
                         };
-                    let phonotactic_bonus = if !chime_phonetics::can_segment_exact(lower_sub)
-                        && classify_code_switch(raw_sub) == CodeSwitchSignal::PhonotacticEnglish
+                    let phonotactic_bonus = if chime_phonetics::can_segment_exact(lower_sub) {
+                        0.0
+                    } else if classify_code_switch(raw_sub) == CodeSwitchSignal::PhonotacticEnglish
                     {
                         1.2
+                    } else if start == 0
+                        && end == n
+                        && (3..=8).contains(&lower_sub.len())
+                        && (eng.is_tech_term || eng.log_prob > -5.8)
+                    {
+                        // Common standalone non-Pinyin English words (`not`, `for`, `mac`, `git`,
+                        // `log`, `run`, `fix`, `app`) must beat nonsensical 3-char Jianpin
+                        // concatenations like `not -> 嗯呕吐`!
+                        2.4
                     } else {
                         0.0
                     };
@@ -1930,7 +2044,11 @@ impl LatticeDecoder {
                     }
                 }
                 if has_touch_hints && len <= 6 {
-                    let touch_base_pen = if is_exact_syl.is_some() { 0.55 } else { 0.35 };
+                    // When the user already typed an exact Mandarin syllable (e.g. `mang` in
+                    // `taimang`), require a strong penalty (`1.85`) so a nearby border key (`l`)
+                    // never hijacks exact Pinyin (`太忙` -> `太郎`), while keeping `0.35` for
+                    // genuinely invalid/non-exact near-miss typos (e.g. `no` -> `ni`).
+                    let touch_base_pen = if is_exact_syl.is_some() { 1.85 } else { 0.35 };
                     for (tid, tcost) in
                         generate_touch_typo_variants(sub, &ctx.touch_hints[i..i + len])
                     {
@@ -2814,8 +2932,20 @@ mod tests {
                 kind: MatchKind::Exact,
                 consumed_bytes: 8,
             },
+            Candidate {
+                text: "两话".into(),
+                score: -4.5,
+                kind: MatchKind::Exact,
+                consumed_bytes: 8,
+            },
         ];
         let late_rerank = vec![
+            Candidate {
+                text: "两话".into(),
+                score: -1.5,
+                kind: MatchKind::Exact,
+                consumed_bytes: 8,
+            },
             Candidate {
                 text: "量化".into(),
                 score: -2.0,
@@ -2831,8 +2961,11 @@ mod tests {
         ];
 
         let guarded = apply_anti_jitter_freeze_window(&initial, late_rerank, 75, 60);
+        // Freeze ALL visible first-page slots (1..=5) after freeze window so pressing `2` or `3`
+        // NEVER commits a silently swapped word!
         assert_eq!(guarded[0].text, "亮化");
         assert_eq!(guarded[1].text, "量化");
+        assert_eq!(guarded[2].text, "两话");
     }
 
     #[test]
@@ -2980,6 +3113,38 @@ mod tests {
         assert!(
             cands.iter().take(3).any(|c| c.text == "我的"),
             "2D touch hints should surface 我的 near top for near-miss woda: {cands:?}"
+        );
+    }
+
+    #[test]
+    fn test_should_not_let_touch_neighbor_hijack_exact_pinyin_word() {
+        let mut lex = Lexicon::with_builtin_seed();
+        lex.insert_pinyin_word("太忙", "tai mang", -5.64, false);
+        lex.insert_pinyin_word("太郎", "tai lang", -4.87, false);
+        lex.insert_pinyin_word("太芒", "tai mang", -7.20, false);
+
+        let store = UserStore::new();
+        let dec = LatticeDecoder::new();
+
+        // User typed exact `taimang`, with a mild neighbor hint `m -> l` (e.g. from right-edge
+        // thumb drift). Because `mang` is already an exact valid syllable, `l` must NOT outrank
+        // `太忙`!
+        let mut hints = vec![TouchKeyHint::default(); 7];
+        hints[3] = TouchKeyHint {
+            neighbors: SmallVec::from_slice(&[chime_phonetics::TouchKeyAlt {
+                key: b'l',
+                cost: 0.15,
+            }]),
+        };
+        let ctx = DecodeContext {
+            touch_hints: &hints,
+            ..DecodeContext::default()
+        };
+        let cands = dec.decode("taimang", &lex, &store, &ctx);
+        assert_eq!(
+            cands.first().map(|c| c.text.as_str()),
+            Some("太忙"),
+            "exact pinyin 太忙 must outrank touch-neighbor 太郎: {cands:?}"
         );
     }
 
@@ -3268,5 +3433,79 @@ mod tests {
         let ms_even = valid_next_pinyin_keys("ud", ShuangpinScheme::Microsoft);
         assert_eq!(ms_even & mask_of("ae"), 0);
         assert_ne!(ms_even & mask_of("ovui"), 0);
+    }
+
+    #[test]
+    fn test_single_rejection_demotes_without_vanishing_word() {
+        let mut lex = Lexicon::new();
+        lex.insert_pinyin_word("你好", "ni hao", -2.5, false);
+        lex.insert_pinyin_word("你号", "ni hao", -3.8, false);
+        lex.insert_pinyin_word("拟好", "ni hao", -4.2, false);
+        lex.insert_pinyin_word("你", "ni", -2.0, false);
+        lex.insert_pinyin_word("好", "hao", -2.1, false);
+
+        let mut store = UserStore::new();
+        // Simulate GitHub #49: user types `nihao` and picks #2 (`你号`) once.
+        store.record_negative_feedback("nihao", "你好", "你号");
+        store.record_commit("nihao", "你号", "com.apple.Notes", 1_000);
+
+        let dec = LatticeDecoder::new();
+        let ctx = DecodeContext {
+            now_epoch_secs: 1_010,
+            app_bundle_id: "com.apple.Notes",
+            ..DecodeContext::default()
+        };
+        let cands = dec.decode("nihao", &lex, &store, &ctx);
+        assert_eq!(cands[0].text, "你号");
+        // Rejected word `你好` must remain immediately accessible on Page 1 — never vanished!
+        assert!(
+            cands.iter().take(5).any(|c| c.text == "你好"),
+            "rejected word 你好 vanished from Page 1: {:?}",
+            cands.iter().map(|c| (&c.text, c.score)).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn test_shuangpin_english_words_never_split_with_spurious_spaces() {
+        let mut lex = Lexicon::new();
+        // Seed generic + capitalized dictionary words mirroring GitHub #40 (`Ch rome`, `act ion`,
+        // `mile stone`, `Ins ights`).
+        lex.insert_english_term("Chrome", -4.2, true);
+        lex.insert_english_term("Ch", -4.0, false);
+        lex.insert_english_term("Rome", -4.5, false);
+        lex.insert_english_term("action", -4.4, false);
+        lex.insert_english_term("act", -4.0, false);
+        lex.insert_english_term("ion", -4.3, false);
+        lex.insert_english_term("milestone", -5.0, false);
+        lex.insert_english_term("mile", -4.1, false);
+        lex.insert_english_term("stone", -4.2, false);
+        lex.insert_english_term("insights", -4.8, false);
+        lex.insert_english_term("Ins", -4.0, false);
+
+        let store = UserStore::new();
+        let dec = LatticeDecoder::new();
+        let ctx = DecodeContext {
+            scheme: ShuangpinScheme::Xiaohe,
+            ..DecodeContext::default()
+        };
+
+        for (query, expected) in [
+            ("chrome", "Chrome"),
+            ("action", "action"),
+            ("milestone", "milestone"),
+            ("insights", "insights"),
+        ] {
+            let cands = dec.decode(query, &lex, &store, &ctx);
+            assert!(
+                cands.iter().take(3).any(|c| c.text == expected),
+                "expected intact {expected} for Shuangpin `{query}`, got {:?}",
+                cands.iter().take(5).map(|c| &c.text).collect::<Vec<_>>()
+            );
+            assert!(
+                !cands.first().is_some_and(|c| c.text.contains(' ')),
+                "top candidate for Shuangpin `{query}` split with spurious space: {:?}",
+                cands.first()
+            );
+        }
     }
 }

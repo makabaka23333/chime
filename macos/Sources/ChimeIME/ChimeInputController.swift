@@ -239,7 +239,6 @@ public final class ChimeInputController: IMKInputController {
         let flags = input.flags
         let shiftDown = flags.contains(.shift)
         let hasCmdOrCtrl = !flags.isDisjoint(with: [.command, .control, .option])
-        let charsIgnoringMods = event.charactersIgnoringModifiers
         let secure = IsSecureEventInputEnabled()
 
         // Hold-to-talk offline voice dictation observes modifier changes and owns keyboard events
@@ -256,7 +255,7 @@ public final class ChimeInputController: IMKInputController {
             if type == .keyDown && RewritePreviewPanel.shared.isVisible {
                 return RewritePreviewPanel.shared.handleKeyDown(
                     keyCode: keyCode,
-                    chars: charsIgnoringMods
+                    chars: input.charactersIgnoringModifiers
                 )
             }
             return false
@@ -448,7 +447,10 @@ public final class ChimeInputController: IMKInputController {
         update.apply(to: client)
 
         // Reuse the locked candidate-panel caret anchor mid-composition instead of making 3
-        // synchronous cross-process IMK caret XPC round-trips on every single letter!
+        // synchronous cross-process IMK caret XPC round-trips on every single letter, while still
+        // re-sampling the first few keystrokes (`preedit <= 4`) so Canvas web editors like Google
+        // Docs that asynchronously move their hidden composition iframe onto the document caret
+        // snap immediately out of the viewport top-left corner (GitHub #45).
         let willShowPanel = !resp.preedit_text.isEmpty || !resp.ghost_text.isEmpty
         let needsCaretQuery: Bool = MainActor.assumeIsolated {
             if needsToastAnchor {
@@ -457,7 +459,9 @@ public final class ChimeInputController: IMKInputController {
             if !willShowPanel {
                 return false
             }
-            return CandidatePanel.shared.activeAnchorCaret == nil || !resp.committed_text.isEmpty
+            return CandidatePanel.shared.activeAnchorCaret == nil
+                || resp.preedit_text.count <= 4
+                || !resp.committed_text.isEmpty
         }
         let rect = needsCaretQuery ? ChimeEngineBridge.queryValidatedCaretRect(from: client) : nil
 

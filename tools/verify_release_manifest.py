@@ -35,6 +35,13 @@ def verify_manifest(manifest_path: Path) -> int:
             None,
         ),
     ]
+    for label, url_key, bytes_key in [
+        ("micro_pack", "micro_pack_url", "micro_pack_bytes"),
+        ("rewrite_lora", "rewrite_lora_url", "rewrite_lora_bytes"),
+        ("voice_pro_lora", "voice_pro_lora_url", "voice_pro_lora_bytes"),
+    ]:
+        if m.get(url_key):
+            checks.append((label, m[url_key], m.get(bytes_key)))
 
     print(f"[L4 PM-13 Online Manifest Gate] Verifying v{ver} ({len(checks)} URLs)...", flush=True)
     failures: List[str] = []
@@ -65,7 +72,7 @@ def verify_manifest(manifest_path: Path) -> int:
             print(f"  - {f}", file=sys.stderr)
         return 1
 
-    print("[L4 PASSED] All 7 release URLs returned HTTP 200 with exact byte counts.", flush=True)
+    print(f"[L4 PASSED] All {len(checks)} release URLs returned HTTP 200 with exact byte counts.", flush=True)
     return 0
 
 

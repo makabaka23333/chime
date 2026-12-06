@@ -14,6 +14,7 @@ import UIKit
 final class KeyboardViewController: UIInputViewController {
     private var engineBridge: ChimeEngineBridge?
     private var settings: ChimeSharedSettings = ChimeSharedSettings.load()
+    private var lastAppliedSettings: ChimeSharedSettings?
     private var lastResponse: ChimeEngineResponse = .empty
     private var isGridExpanded: Bool = false
 
@@ -32,7 +33,20 @@ final class KeyboardViewController: UIInputViewController {
     private var microRerankGen: UInt64 = 0
     private var microRerankWork: DispatchWorkItem?
     private var microRerankedEngineIndices: [Int]?
+    private var candidatesPresentedAt: CFTimeInterval = 0
+    /// Once the user explicitly interacts with candidates (partial pick, paging, or grid expansion)
+    /// during a composition, lock the candidate bar so async ANE reranking NEVER swaps their pick.
+    private var userLockedCandidateBar: Bool = false
     private var hadBackspaceDuringComposition: Bool = false
+    /// Context-ranked post-commit punctuation pills shown in `CandidateBarView` (`RES-150 Wave 12b`).
+    private var postCommitPunctuations: [String] = []
+    private var lastIdleSpaceTapTime: TimeInterval = 0
+    private var lastIdleSpaceEligibleForDoubleTap: Bool = false
+    private var lastIdleSpaceContextSnapshot: String = ""
+    /// True strictly between `viewDidAppear` and `viewWillDisappear` so Darwin `voiceReady`
+    /// notifications received while the host app is backgrounded never consume & drop handoff text.
+    private var isKeyboardVisible: Bool = false
+    private var voiceDecodingWatchdog: DispatchWorkItem?
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -53,12 +67,26 @@ final class KeyboardViewController: UIInputViewController {
         qwertyView.needsGlobeKey = needsInputModeSwitchKey
         syncSurroundingContext()
         updateReturnKeyAppearance()
-        consumePendingVoiceHandoffIfSafe()
         refreshUI()
+    }
+
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        isKeyboardVisible = true
+        consumePendingVoiceHandoffIfSafe()
+        // Some host apps (e.g. WeChat) finish attaching `textDocumentProxy` one runloop after
+        // `viewDidAppear`; re-check once after 150 ms in case the handoff arrived mid-transition.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+            self?.consumePendingVoiceHandoffIfSafe()
+        }
     }
 
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
+        isKeyboardVisible = false
+        voiceDecodingWatchdog?.cancel()
+        voiceDecodingWatchdog = nil
+        qwertyView.flushTouchCalibrationIfNeeded()
         flushMarkedPreeditIfNeeded()
     }
 
@@ -70,6 +98,8 @@ final class KeyboardViewController: UIInputViewController {
             engineBridge?.resetSession()
             lastResponse = .empty
             lastSyncedContext = ""
+            postCommitPunctuations = []
+            lastIdleSpaceEligibleForDoubleTap = false
             hadBackspaceDuringComposition = false
             qwertyView.discardPendingTouchSamples()
             qwertyView.validNextKeyMask = 0
@@ -152,6 +182,9 @@ final class KeyboardViewController: UIInputViewController {
         candidateBar.onAcceptGhost = { [weak self] in
             self?.acceptGhostSuggestion()
         }
+        candidateBar.onInsertQuickPunctuation = { [weak self] mark in
+            self?.handleQuickPunctuationTap(mark)
+        }
         candidateBar.onToggleExpandGrid = { [weak self] in
             self?.toggleCandidateGrid()
         }
@@ -178,14 +211,19 @@ final class KeyboardViewController: UIInputViewController {
             self?.setGridExpanded(false)
         }
 
-        inlineVoiceOverlay.onStopAndTranscribe = {
+        inlineVoiceOverlay.onStopAndTranscribe = { [weak self] in
             ChimeDarwinNotifier.post(ChimeAppGroup.voiceBgStopNotificationName)
+            self?.armVoiceDecodingWatchdog()
         }
         inlineVoiceOverlay.onCancel = { [weak self] in
+            self?.voiceDecodingWatchdog?.cancel()
+            self?.voiceDecodingWatchdog = nil
             ChimeDarwinNotifier.post(ChimeAppGroup.voiceBgCancelNotificationName)
             self?.inlineVoiceOverlay.isHidden = true
         }
         inlineVoiceOverlay.onOpenFullStudio = { [weak self] in
+            self?.voiceDecodingWatchdog?.cancel()
+            self?.voiceDecodingWatchdog = nil
             ChimeDarwinNotifier.post(ChimeAppGroup.voiceBgCancelNotificationName)
             self?.inlineVoiceOverlay.isHidden = true
             self?.openURLViaResponderChain(ChimeAppGroup.dictateKeepaliveURL)
@@ -199,6 +237,9 @@ final class KeyboardViewController: UIInputViewController {
         }
         qwertyView.onSpaceTap = { [weak self] in
             self?.handleSpaceTap()
+        }
+        qwertyView.onSpaceSwipeRight = { [weak self] in
+            self?.acceptGhostSuggestion()
         }
         qwertyView.onReturnTap = { [weak self] in
             self?.handleReturnTap()
@@ -253,8 +294,12 @@ final class KeyboardViewController: UIInputViewController {
         qwertyView.hapticsEnabled = settings.hapticsEnabled
         qwertyView.isChinesePunctuation = settings.chinesePunctuation
         qwertyView.shuangpinScheme = settings.scheme
+        qwertyView.swipeUpNumbersEnabled = settings.swipeUpNumbers
         qwertyView.reloadTouchCalibration()
-        engineBridge?.applySharedSettings(settings)
+        if lastAppliedSettings != settings {
+            lastAppliedSettings = settings
+            engineBridge?.applySharedSettings(settings)
+        }
     }
 
     private func syncSurroundingContext() {
@@ -275,22 +320,30 @@ final class KeyboardViewController: UIInputViewController {
         switch rkt {
         case .search, .google, .yahoo:
             qwertyView.returnKeyTitle = "搜索"
+            qwertyView.isPrimaryReturnAction = true
         case .send:
             qwertyView.returnKeyTitle = "发送"
+            qwertyView.isPrimaryReturnAction = true
         case .go:
             qwertyView.returnKeyTitle = "前往"
+            qwertyView.isPrimaryReturnAction = true
         case .done:
             qwertyView.returnKeyTitle = "完成"
+            qwertyView.isPrimaryReturnAction = true
         case .next:
             qwertyView.returnKeyTitle = "下一项"
+            qwertyView.isPrimaryReturnAction = false
         default:
             qwertyView.returnKeyTitle = "换行"
+            qwertyView.isPrimaryReturnAction = false
         }
     }
 
     // MARK: - Key Processing
 
     private func handleLetterTap(ascii: UInt8, shifted: Bool, neighbors: [ChimeTouchNeighbor]) {
+        postCommitPunctuations = []
+        lastIdleSpaceEligibleForDoubleTap = false
         if isSecureTextField {
             let scalar = UnicodeScalar(ascii)
             textDocumentProxy.insertText(String(scalar))
@@ -307,13 +360,39 @@ final class KeyboardViewController: UIInputViewController {
         applyEngineResponse(resp, fallbackInsert: resp.handled ? nil : String(UnicodeScalar(ascii)))
     }
 
+    private func handleQuickPunctuationTap(_ mark: String) {
+        postCommitPunctuations = []
+        lastIdleSpaceEligibleForDoubleTap = false
+        if isSecureTextField {
+            textDocumentProxy.insertText(mark)
+            return
+        }
+        flushMarkedPreeditIfNeeded()
+        textDocumentProxy.insertText(mark)
+        lastSyncedContext = String((lastSyncedContext + mark).suffix(64))
+        engineBridge?.syncContext(lastSyncedContext)
+        refreshUI()
+    }
+
     private func handleSymbolTap(_ text: String) {
+        postCommitPunctuations = []
+        lastIdleSpaceEligibleForDoubleTap = false
         if isSecureTextField {
             textDocumentProxy.insertText(text)
             return
         }
         // Single ASCII punctuation routes through engine for smart punctuation & preedit auto-commit.
         if text.utf8.count == 1, let byte = text.utf8.first, let bridge = engineBridge {
+            // If CoreML reranked the visible #1 candidate, commit THAT exact displayed candidate
+            // first so Rust never falls back to its pre-rerank #0!
+            if !lastResponse.preeditText.isEmpty,
+               let map = microRerankedEngineIndices,
+               let displayedTopEngineIdx = map.first
+            {
+                cancelPendingMicroRerank()
+                let commitResp = bridge.selectCandidate(at: displayedTopEngineIdx)
+                applyEngineResponse(commitResp, fallbackInsert: nil)
+            }
             let resp = bridge.processKey(asciiChar: byte, keyCode: 0, shift: false, secureInput: false)
             applyEngineResponse(resp, fallbackInsert: resp.handled ? nil : text)
             return
@@ -321,6 +400,7 @@ final class KeyboardViewController: UIInputViewController {
         flushMarkedPreeditIfNeeded()
         textDocumentProxy.insertText(text)
         syncSurroundingContext()
+        refreshUI()
     }
 
     private func handleSpaceTap() {
@@ -328,6 +408,44 @@ final class KeyboardViewController: UIInputViewController {
             textDocumentProxy.insertText(" ")
             return
         }
+        // Smart Double-Space (`RES-150 Wave 12b`): when idle right after a Chinese/English word,
+        // double-tapping Space within 360 ms replaces the first space with context-aware sentence-end
+        // punctuation (`？` for questions, `。` for Chinese statements, `? `/`. ` in English mode).
+        if lastResponse.preeditText.isEmpty {
+            let now = Date().timeIntervalSinceReferenceDate
+            if lastIdleSpaceEligibleForDoubleTap && (now - lastIdleSpaceTapTime) < 0.36 {
+                lastIdleSpaceEligibleForDoubleTap = false
+                lastIdleSpaceTapTime = 0
+                postCommitPunctuations = []
+                textDocumentProxy.deleteBackward()
+                let endMark = SmartPunctuationAdvisor.sentenceEndPunctuation(
+                    forSentence: lastIdleSpaceContextSnapshot,
+                    chinesePunct: settings.chinesePunctuation,
+                    isEnglishMode: lastResponse.inlineEnglishMode
+                )
+                textDocumentProxy.insertText(endMark)
+                lastSyncedContext = String((lastIdleSpaceContextSnapshot + endMark).suffix(64))
+                engineBridge?.syncContext(lastSyncedContext)
+                refreshUI()
+                return
+            }
+
+            let rawBefore = textDocumentProxy.documentContextBeforeInput ?? lastSyncedContext
+            let tail = String(rawBefore.suffix(48))
+            lastIdleSpaceContextSnapshot = tail
+            lastIdleSpaceEligibleForDoubleTap = SmartPunctuationAdvisor.endsWithWordCharacter(tail)
+            lastIdleSpaceTapTime = now
+            postCommitPunctuations = []
+        } else {
+            lastIdleSpaceEligibleForDoubleTap = false
+            // Strict WYSIWYG: if CoreML reranked the displayed #1 candidate, Space MUST commit the
+            // exact displayed #1 word rather than Rust's pre-rerank #0!
+            if let map = microRerankedEngineIndices, !map.isEmpty {
+                selectCandidate(at: 0)
+                return
+            }
+        }
+
         guard let bridge = engineBridge else {
             textDocumentProxy.insertText(" ")
             return
@@ -337,6 +455,8 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     private func handleReturnTap() {
+        postCommitPunctuations = []
+        lastIdleSpaceEligibleForDoubleTap = false
         if isSecureTextField {
             textDocumentProxy.insertText("\n")
             return
@@ -350,6 +470,8 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     private func handleBackspaceTap(deleteWord: Bool) {
+        postCommitPunctuations = []
+        lastIdleSpaceEligibleForDoubleTap = false
         hadBackspaceDuringComposition = true
         qwertyView.markBackspaceInCurrentSequence()
         if isSecureTextField {
@@ -400,6 +522,7 @@ final class KeyboardViewController: UIInputViewController {
             engineIndex = index
         }
         cancelPendingMicroRerank()
+        userLockedCandidateBar = true
         let resp = bridge.selectCandidate(at: engineIndex)
         setGridExpanded(false)
         applyEngineResponse(resp, fallbackInsert: nil)
@@ -431,6 +554,9 @@ final class KeyboardViewController: UIInputViewController {
 
     private func setGridExpanded(_ expanded: Bool) {
         isGridExpanded = expanded && !lastResponse.candidates.isEmpty
+        if isGridExpanded {
+            userLockedCandidateBar = true
+        }
         gridOverlay.isHidden = !isGridExpanded
         if isGridExpanded {
             gridOverlay.update(
@@ -443,6 +569,8 @@ final class KeyboardViewController: UIInputViewController {
 
     private func advanceCandidatePage() {
         guard let bridge = engineBridge else { return }
+        cancelPendingMicroRerank()
+        userLockedCandidateBar = true
         let resp = bridge.nextCandidatePage()
         lastResponse = resp
         gridOverlay.update(
@@ -465,14 +593,31 @@ final class KeyboardViewController: UIInputViewController {
             } else {
                 qwertyView.discardPendingTouchSamples()
             }
+            if !isSecureTextField {
+                lastSyncedContext = String((lastSyncedContext + resp.committedText).suffix(64))
+                if resp.preeditText.isEmpty && SmartPunctuationAdvisor.endsWithWordCharacter(resp.committedText) {
+                    postCommitPunctuations = SmartPunctuationAdvisor.rankedPunctuations(
+                        forSentence: lastSyncedContext,
+                        chinesePunct: resp.chinesePunctuation,
+                        isEnglishMode: resp.inlineEnglishMode
+                    )
+                } else {
+                    postCommitPunctuations = []
+                }
+            }
         } else if let fallback = fallbackInsert, !fallback.isEmpty {
             textDocumentProxy.insertText(fallback)
+            postCommitPunctuations = []
+        } else if !resp.preeditText.isEmpty {
+            postCommitPunctuations = []
         }
         if resp.preeditText.isEmpty {
             hadBackspaceDuringComposition = false
+            userLockedCandidateBar = false
         }
         lastResponse = resp
         microRerankedEngineIndices = nil
+        candidatesPresentedAt = CACurrentMediaTime()
         updateValidNextKeyMask(for: resp)
         if resp.candidates.isEmpty && isGridExpanded {
             isGridExpanded = false
@@ -509,6 +654,7 @@ final class KeyboardViewController: UIInputViewController {
         guard !isSecureTextField,
               !resp.inlineEnglishMode,
               !isGridExpanded,
+              !userLockedCandidateBar,
               resp.preeditText.count >= 2,
               resp.candidates.count >= 2,
               CoreMLMicroReranker.shared.isAvailable
@@ -524,8 +670,51 @@ final class KeyboardViewController: UIInputViewController {
         let texts = snapshotCandidates.prefix(topK).map(\.text)
         let scores = snapshotCandidates.prefix(topK).map(\.score)
 
+        // When the ANE Micro-SNLM is already warm in memory and the user is composing a multi-char
+        // phrase (`>= 4` raw keys), run debounced Rust `rescoreGuided` for mid-sentence open-prefix
+        // beam guidance + `{的,地,得}` grammatical polish (~1.5–3 ms total, zero cold load on main).
+        if resp.preeditText.count >= 4, CoreMLMicroReranker.shared.isModelWarm {
+            let work = DispatchWorkItem { [weak self] in
+                guard let self,
+                      self.microRerankGen == gen,
+                      !self.isGridExpanded,
+                      !self.isSecureTextField,
+                      !self.userLockedCandidateBar,
+                      (CACurrentMediaTime() - self.candidatesPresentedAt) <= 0.14,
+                      CoreMLMicroReranker.shared.isModelWarm,
+                      let bridge = self.engineBridge
+                else { return }
+
+                guard let guided = bridge.rescoreGuided(
+                    generationID: resp.generationID,
+                    scorer: { left, batch in
+                        CoreMLMicroReranker.shared.scoreBatchSync(
+                            leftContext: left,
+                            candidates: batch
+                        )
+                    }
+                ), !guided.candidates.isEmpty else {
+                    return
+                }
+
+                let sameOrder = guided.candidates.count == snapshotCandidates.count
+                    && zip(guided.candidates, snapshotCandidates).allSatisfy { $0.text == $1.text }
+                if sameOrder { return }
+
+                self.lastResponse = guided
+                self.microRerankedEngineIndices = nil
+                self.refreshUI()
+            }
+            microRerankWork = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(26), execute: work)
+            return
+        }
+
+        // Cold-load or short single-word (`2–3` keys) path: strictly asynchronous off-main-thread
+        // ANE rescore so cold model compilation never stalls `@MainActor` during rapid typing.
         let work = DispatchWorkItem { [weak self] in
             guard let strongSelf = self else { return }
+
             CoreMLMicroReranker.shared.rescore(
                 leftContext: leftContext,
                 candidates: texts,
@@ -543,12 +732,19 @@ final class KeyboardViewController: UIInputViewController {
                 // Skip UI update if order is unchanged.
                 if reorderedPrefix == Array(0..<topK) { return }
 
+                // Anti-Jitter WYSIWYG lock: once Stage-1 candidates have been visible for > 140 ms,
+                // freeze the ENTIRE visible bar so none of slots 1..N can jump underneath the user's thumb!
+                if (CACurrentMediaTime() - self.candidatesPresentedAt) > 0.14 {
+                    return
+                }
+                let finalPrefix = reorderedPrefix
+
                 var newCandidates: [ChimeCandidate] = []
                 newCandidates.reserveCapacity(snapshotCandidates.count)
                 var indexMap: [Int] = []
                 indexMap.reserveCapacity(snapshotCandidates.count)
 
-                for origIdx in reorderedPrefix {
+                for origIdx in finalPrefix {
                     newCandidates.append(snapshotCandidates[origIdx])
                     indexMap.append(origIdx)
                 }
@@ -578,17 +774,32 @@ final class KeyboardViewController: UIInputViewController {
             }
         }
         microRerankWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(45), execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(22), execute: work)
     }
 
     private func flushMarkedPreeditIfNeeded() {
+        let rerankedTop = microRerankedEngineIndices?.first
         cancelPendingMicroRerank()
         guard !lastResponse.preeditText.isEmpty, let bridge = engineBridge else { return }
-        let resp = bridge.commitCompositionIfActive()
-        if !resp.committedText.isEmpty {
-            textDocumentProxy.insertText(resp.committedText)
+        if let topIdx = rerankedTop {
+            let pickResp = bridge.selectCandidate(at: topIdx)
+            if !pickResp.committedText.isEmpty {
+                textDocumentProxy.insertText(pickResp.committedText)
+            }
+            if !pickResp.preeditText.isEmpty {
+                let tailResp = bridge.commitCompositionIfActive()
+                if !tailResp.committedText.isEmpty {
+                    textDocumentProxy.insertText(tailResp.committedText)
+                }
+            }
+        } else {
+            let resp = bridge.commitCompositionIfActive()
+            if !resp.committedText.isEmpty {
+                textDocumentProxy.insertText(resp.committedText)
+            }
         }
         hadBackspaceDuringComposition = false
+        userLockedCandidateBar = false
         qwertyView.discardPendingTouchSamples()
         qwertyView.validNextKeyMask = 0
         lastResponse = .empty
@@ -597,12 +808,17 @@ final class KeyboardViewController: UIInputViewController {
 
     private func refreshUI() {
         qwertyView.isEnglishMode = lastResponse.inlineEnglishMode
+        let hasGhost = !lastResponse.ghostText.isEmpty
+            && lastResponse.preeditText.isEmpty
+            && !isSecureTextField
+        qwertyView.hasPendingGhostContinuation = hasGhost
         candidateBar.update(
             response: lastResponse,
             settings: settings,
             isSecureEntry: isSecureTextField,
             isGridExpanded: isGridExpanded,
-            hasFullAccess: hasFullAccess
+            hasFullAccess: hasFullAccess,
+            postCommitPunctuations: postCommitPunctuations
         )
     }
 
@@ -617,63 +833,222 @@ final class KeyboardViewController: UIInputViewController {
         flushMarkedPreeditIfNeeded()
         setGridExpanded(false)
 
-        // Mode B: if `Chime.app` background audio daemon is alive, stay right inside the host
-        // app (WeChat / Notes) with zero app switching!
-        if VoiceBackgroundStateStore.isBackgroundSessionAlive() {
+        // Mode B: if `Chime.app` background audio daemon is alive AND ready in `.standby`, stay
+        // right inside the host app (WeChat / Notes) with zero app switching! If the daemon is
+        // wedged in `.decoding` or `.error`, open foreground `Chime.app` Metal GPU studio directly.
+        if VoiceBackgroundStateStore.isBackgroundSessionAlive(),
+           let bgState = VoiceBackgroundStateStore.read(),
+           bgState.phase == .standby
+        {
+            voiceDecodingWatchdog?.cancel()
+            voiceDecodingWatchdog = nil
             inlineVoiceOverlay.resetForListening()
             inlineVoiceOverlay.isHidden = false
             ChimeDarwinNotifier.post(ChimeAppGroup.voiceBgStartNotificationName)
             return
         }
 
-        // One-time wake to activate 10-minute background keepalive + foreground Metal GPU studio.
+        // One-time wake (or instant recovery) to foreground Metal GPU studio (~650 ms).
         openURLViaResponderChain(ChimeAppGroup.dictateKeepaliveURL)
+    }
+
+    private func armVoiceDecodingWatchdog() {
+        voiceDecodingWatchdog?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, !self.inlineVoiceOverlay.isHidden else { return }
+            self.inlineVoiceOverlay.apply(
+                state: VoiceBackgroundState(
+                    phase: .error,
+                    errorMessage: "语音识别响应超时，请点右侧「大屏模式」"
+                )
+            )
+        }
+        voiceDecodingWatchdog = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 6.0, execute: work)
     }
 
     private func handleBackgroundVoiceStateUpdate() {
         guard !inlineVoiceOverlay.isHidden, let state = VoiceBackgroundStateStore.read() else { return }
         inlineVoiceOverlay.apply(state: state)
         if state.phase == .standby || state.phase == .inactive {
+            voiceDecodingWatchdog?.cancel()
+            voiceDecodingWatchdog = nil
             inlineVoiceOverlay.isHidden = true
+        } else if state.phase == .error {
+            voiceDecodingWatchdog?.cancel()
+            voiceDecodingWatchdog = nil
         }
     }
 
     private func consumePendingVoiceHandoffIfSafe() {
-        guard !isSecureTextField, hasFullAccess else { return }
+        // Strictly require `isKeyboardVisible`: never consume & delete `voice-handoff.json` while
+        // the host app (WeChat) is backgrounded, because iOS silently drops `insertText()` then!
+        guard isKeyboardVisible, !isSecureTextField, hasFullAccess else { return }
         guard let payload = VoiceHandoffStore.consumePending() else { return }
+        voiceDecodingWatchdog?.cancel()
+        voiceDecodingWatchdog = nil
+        inlineVoiceOverlay.isHidden = true
         textDocumentProxy.insertText(payload.finalText)
         engineBridge?.recordVoiceCommit(payload.finalText)
         syncSurroundingContext()
     }
 
-    /// Standard documented iOS App Extension responder-chain URL handoff to open `chime://dictate`
+    /// Standard iOS 18+ App Extension responder-chain URL handoff to open `chime://dictate`
     /// inside host `Chime.app` without referencing unavailable `UIApplication.shared`.
     ///
-    /// Strictly targets `UIApplication` (skipping `UIScene`, whose `openURL:options:completionHandler:`
-    /// expects `UISceneOpenExternalURLOptions` rather than `NSDictionary` and throws
-    /// `NSInvalidArgumentException` if passed a dictionary!).
+    /// Passes a real ObjC completion block (`@convention(block) (Bool) -> Void`) to
+    /// `openURL:options:completionHandler:` (required on iOS 18+, where legacy `openURL:` is a no-op)
+    /// and falls back to `extensionContext?.open(url)` if the responder chain yields no `UIApplication`.
     private func openURLViaResponderChain(_ url: URL) {
         let modernSelector = NSSelectorFromString("openURL:options:completionHandler:")
-        let legacySelector = NSSelectorFromString("openURL:")
-        typealias ModernOpenIMP = @convention(c) (AnyObject, Selector, NSURL, NSDictionary, AnyObject?) -> Void
+        typealias CompletionBlock = @convention(block) (Bool) -> Void
+        typealias ModernOpenIMP = @convention(c) (AnyObject, Selector, NSURL, NSDictionary, CompletionBlock?) -> Void
+
+        let completion: CompletionBlock = { [weak self] opened in
+            if !opened {
+                Task { @MainActor [weak self] in
+                    self?.candidateBar.showTransientHint("请打开 Chime 主 App 开启离线语音")
+                }
+            }
+        }
 
         var responder: UIResponder? = self
         while let current = responder {
-            if let application = current as? UIApplication {
-                if application.responds(to: modernSelector),
-                   let method = class_getInstanceMethod(type(of: application), modernSelector)
-                {
-                    let imp = method_getImplementation(method)
-                    let fn = unsafeBitCast(imp, to: ModernOpenIMP.self)
-                    fn(application, modernSelector, url as NSURL, NSDictionary(), nil)
-                    return
-                }
-                if application.responds(to: legacySelector) {
-                    _ = application.perform(legacySelector, with: url)
-                    return
-                }
+            if let application = current as? UIApplication,
+               application.responds(to: modernSelector),
+               let method = class_getInstanceMethod(type(of: application), modernSelector)
+            {
+                let imp = method_getImplementation(method)
+                let fn = unsafeBitCast(imp, to: ModernOpenIMP.self)
+                fn(application, modernSelector, url as NSURL, NSDictionary(), completion)
+                return
             }
             responder = current.next
         }
+
+        if let extCtx = extensionContext {
+            extCtx.open(url) { [weak self] opened in
+                if !opened {
+                    Task { @MainActor [weak self] in
+                        self?.candidateBar.showTransientHint("请打开 Chime 主 App 开启离线语音")
+                    }
+                }
+            }
+        } else {
+            candidateBar.showTransientHint("请打开 Chime 主 App 开启离线语音")
+        }
+    }
+}
+
+/// Zero-allocation `< 0.05 ms` Chinese/English prosody advisor ranking post-commit quick punctuation
+/// pills and choosing Smart Double-Space sentence terminators (`RES-150 Wave 12b`).
+private enum SmartPunctuationAdvisor {
+    private static let trailingQuestionSuffixes: [String] = [
+        "吗", "呢", "么", "嘛", "啥", "谁", "哪", "哪里", "哪儿", "几个", "多少", "多远", "多久",
+        "是不是", "有没有", "能不能", "好不好", "对不对", "行不行", "可不可以", "要不要", "会不会",
+        "可以吗", "行吗", "好吗", "对吗", "是吗", "干嘛", "咋办", "怎么办", "怎么样", "怎么回事",
+    ]
+    private static let clauseQuestionMarkers: [String] = [
+        "为什么", "为何", "怎么", "怎样", "什么", "哪个", "哪些", "哪里", "几时", "几点", "多久",
+        "多少", "是不是", "有没有", "能不能", "可不可以", "是否", "能否", "请问", "难道", "究竟",
+    ]
+    private static let englishQuestionStarters: [String] = [
+        "who ", "what ", "where ", "when ", "why ", "how ",
+        "is ", "are ", "was ", "were ", "can ", "could ", "would ", "will ", "do ", "does ", "did ", "have ", "has ",
+    ]
+    private static let exclamationMarkers: [String] = [
+        "真棒", "真好", "太好了", "太棒了", "太赞了", "好耶", "加油", "哈哈", "天哪", "哇",
+        "绝了", "厉害了", "辛苦了", "谢谢啦", "祝贺", "恭喜",
+    ]
+    private static let midClauseConnectors: [String] = [
+        "如果", "因为", "但是", "虽然", "不过", "所以", "然后", "而且", "并且", "或者", "另外",
+        "其实", "比如", "例如", "关于", "对于", "我觉得", "我希望", "我认为", "主要是", "意思是",
+    ]
+
+    static func endsWithWordCharacter(_ text: String) -> Bool {
+        guard let last = text.last else { return false }
+        if last.isWhitespace || last.isNewline || last.isPunctuation || last.isSymbol {
+            return false
+        }
+        return true
+    }
+
+    /// Extracts the active trailing clause after the most recent sentence/clause punctuation.
+    private static func activeClause(from text: String) -> String {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        let separators = CharacterSet(charactersIn: "。！？；\n.!?;")
+        if let range = trimmed.rangeOfCharacter(from: separators, options: .backwards) {
+            return String(trimmed[range.upperBound...]).trimmingCharacters(in: .whitespaces)
+        }
+        return String(trimmed.suffix(36))
+    }
+
+    static func isQuestionSentence(_ text: String) -> Bool {
+        let clause = activeClause(from: text)
+        guard !clause.isEmpty else { return false }
+        for suf in trailingQuestionSuffixes where clause.hasSuffix(suf) {
+            return true
+        }
+        for marker in clauseQuestionMarkers where clause.contains(marker) {
+            return true
+        }
+        let lower = clause.lowercased()
+        for starter in englishQuestionStarters where lower.hasPrefix(starter) {
+            return true
+        }
+        return false
+    }
+
+    static func isExclamationSentence(_ text: String) -> Bool {
+        let clause = activeClause(from: text)
+        guard !clause.isEmpty else { return false }
+        for marker in exclamationMarkers where clause.contains(marker) {
+            return true
+        }
+        if clause.contains("太") && clause.hasSuffix("了") {
+            return true
+        }
+        return false
+    }
+
+    static func rankedPunctuations(
+        forSentence text: String,
+        chinesePunct: Bool,
+        isEnglishMode: Bool
+    ) -> [String] {
+        let useZh = chinesePunct && !isEnglishMode
+        let clause = activeClause(from: text)
+        let comma = useZh ? "，" : ","
+        let period = useZh ? "。" : "."
+        let question = useZh ? "？" : "?"
+        let bang = useZh ? "！" : "!"
+        let pauseOrColon = useZh ? "、" : ":"
+
+        if isQuestionSentence(clause) {
+            return [question, comma, period, bang, pauseOrColon]
+        }
+        if isExclamationSentence(clause) {
+            return [bang, comma, period, question, pauseOrColon]
+        }
+        // Short clauses or trailing connectors strongly prefer comma first; longer completed
+        // statements put period first while keeping comma right beside it.
+        let endsWithConnector = midClauseConnectors.contains { clause.hasSuffix($0) }
+        if !endsWithConnector && clause.count >= 8 {
+            return [period, comma, question, bang, pauseOrColon]
+        }
+        return [comma, period, question, bang, pauseOrColon]
+    }
+
+    static func sentenceEndPunctuation(
+        forSentence text: String,
+        chinesePunct: Bool,
+        isEnglishMode: Bool
+    ) -> String {
+        let useZh = chinesePunct && !isEnglishMode
+        if isQuestionSentence(text) {
+            return useZh ? "？" : "? "
+        }
+        return useZh ? "。" : ". "
     }
 }
