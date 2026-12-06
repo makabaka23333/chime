@@ -22,33 +22,15 @@ public enum CandidateMaterialKind: String, CaseIterable, Identifiable, Sendable 
     }
 }
 
-/// How the cell and badge radii relate to the panel radius.
-public enum RadiusCouplingKind: String, CaseIterable, Identifiable, Sendable {
-    /// Three independent dials; reproduces the v0.26.0 look.
-    case independent
-    /// Inner radii derived as `panelRadius - inset`, the Apple HIG concentric-arc rule.
-    case concentric
-
-    public var id: String { rawValue }
-
-    public var label: String {
-        switch self {
-        case .independent: return "独立"
-        case .concentric: return "同心"
-        }
-    }
-}
-
 /// Tuning dials for `PanelBackdrop`. Defaults reproduce the v0.26.0 chrome.
+///
+/// Inner cell and badge radii are not dialed: they always derive from `panelRadius` by the
+/// concentric-arc rule, so the panel and its contents can never drift out of proportion.
 public struct PanelAppearance: Equatable, Sendable {
     public var material: CandidateMaterialKind
-    public var coupling: RadiusCouplingKind
     public var panelRadius: CGFloat
-    public var cellRadius: CGFloat
-    public var badgeRadius: CGFloat
     public var paddingV: CGFloat
     public var paddingH: CGFloat
-    public var cellPadding: CGFloat
     public var continuousCorners: Bool
     public var bleedMargin: CGFloat
     public var shadowEnabled: Bool
@@ -59,26 +41,18 @@ public struct PanelAppearance: Equatable, Sendable {
 
     public init(
         material: CandidateMaterialKind = .vibrancy,
-        coupling: RadiusCouplingKind = .independent,
         panelRadius: CGFloat = 11,
-        cellRadius: CGFloat = 6,
-        badgeRadius: CGFloat = 5,
         paddingV: CGFloat = 7,
         paddingH: CGFloat = 10,
-        cellPadding: CGFloat = 7,
         continuousCorners: Bool = true,
         bleedMargin: CGFloat = 12,
         shadowEnabled: Bool = true,
         usesHUDMaterial: Bool = false
     ) {
         self.material = material
-        self.coupling = coupling
         self.panelRadius = panelRadius
-        self.cellRadius = cellRadius
-        self.badgeRadius = badgeRadius
         self.paddingV = paddingV
         self.paddingH = paddingH
-        self.cellPadding = cellPadding
         self.continuousCorners = continuousCorners
         self.bleedMargin = bleedMargin
         self.shadowEnabled = shadowEnabled
@@ -225,26 +199,14 @@ public final class PanelBackdrop {
     }
 
     public func resolvedCellRadius(cellHeight: CGFloat) -> CGFloat {
-        let base: CGFloat
-        switch appearance.coupling {
-        case .independent:
-            base = appearance.cellRadius
-        case .concentric:
-            // Derived radii read the dialed panel radius, never the height-clamped one.
-            base = max(appearance.panelRadius - appearance.paddingV, Metrics.innerRadiusFloor)
-        }
+        // Derived radii read the dialed panel radius, never the height-clamped one.
+        let base = max(appearance.panelRadius - appearance.paddingV, Metrics.innerRadiusFloor)
         return clamped(base, height: cellHeight, factor: layerRadiusFactor)
     }
 
     public func resolvedBadgeRadius(cellHeight: CGFloat, badgeHeight: CGFloat) -> CGFloat {
-        let base: CGFloat
-        switch appearance.coupling {
-        case .independent:
-            base = appearance.badgeRadius
-        case .concentric:
-            let inset = appearance.paddingV + (cellHeight - badgeHeight) / 2
-            base = max(appearance.panelRadius - inset, Metrics.innerRadiusFloor)
-        }
+        let inset = appearance.paddingV + (cellHeight - badgeHeight) / 2
+        let base = max(appearance.panelRadius - inset, Metrics.innerRadiusFloor)
         return clamped(base, height: badgeHeight, factor: layerRadiusFactor)
     }
 

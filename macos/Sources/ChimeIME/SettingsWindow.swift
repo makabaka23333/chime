@@ -321,10 +321,10 @@ struct ChimeSettingsView: View {
                     let activePalette = CandidateThemePalette.resolve(config.candidate_theme)
                     let previewFont = CGFloat(min(22, max(13, config.candidate_font_size)))
                     let previewItems = ["清风", "轻风", "清丰", "青峰", "晴风"]
-                    // 同心模式内层圆角 = 面板圆角 − 上下边距，保底 2 pt；与宿主面板派生规则同源。
-                    let previewCellRadius = config.candidate_radius_coupling == "concentric"
-                        ? max(2, config.candidate_panel_radius - config.candidate_padding_v)
-                        : config.candidate_cell_radius
+                    // 内层圆角 = 面板圆角 − 上下边距，保底 2 pt；与宿主面板派生规则同源。
+                    let previewCellRadius = max(2, config.candidate_panel_radius - config.candidate_padding_v)
+                    // 格内边距随字号缩放，与宿主 buildCandidateCell 同源。
+                    let previewCellInset = max(7.0, round(previewFont * 0.45))
                     HStack(spacing: 6) {
                         ForEach(Array(previewItems.enumerated()), id: \.offset) { idx, word in
                             HStack(spacing: 3) {
@@ -335,7 +335,7 @@ struct ChimeSettingsView: View {
                                     .font(.system(size: previewFont, weight: idx == 0 ? .semibold : .regular))
                                     .foregroundStyle(Color(nsColor: idx == 0 ? activePalette.selectedPrimaryText : activePalette.primaryText))
                             }
-                            .padding(.horizontal, config.candidate_cell_padding)
+                            .padding(.horizontal, previewCellInset)
                             .padding(.vertical, 4)
                             .background(
                                 RoundedRectangle(cornerRadius: previewCellRadius)
@@ -1093,7 +1093,7 @@ struct ChimeSettingsView: View {
     }
 }
 
-/// Material, corner-radius coupling, radii and paddings for the floating candidate bar.
+/// Material, panel radius and paddings for the floating candidate bar.
 private struct CandidateAppearanceControls: View {
     @Binding var config: ChimeConfigDTO
 
@@ -1102,8 +1102,6 @@ private struct CandidateAppearanceControls: View {
             OperatingSystemVersion(majorVersion: 26, minorVersion: 0, patchVersion: 0)
         )
     }
-
-    private var isConcentric: Bool { config.candidate_radius_coupling == "concentric" }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -1128,35 +1126,21 @@ private struct CandidateAppearanceControls: View {
                     .foregroundStyle(.secondary)
             }
 
-            Picker("圆角关系", selection: $config.candidate_radius_coupling) {
-                Text("独立（各圆角分别调节）").tag("independent")
-                Text("同心（内层由面板圆角派生）").tag("concentric")
-            }
-
-            if isConcentric {
-                Text("同心模式下：内层圆角 = 面板圆角 − 上下边距（保底 2 pt，不会退化成直角），候选格与徽章圆角由此派生；因此调整上下边距会连带改变内层圆角，两个内层滑杆不可手动调节。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-
             sliderRow("面板圆角", value: $config.candidate_panel_radius, range: 0...24)
-            sliderRow("候选格圆角", value: $config.candidate_cell_radius, range: 0...16, enabled: !isConcentric)
-            sliderRow("徽章圆角", value: $config.candidate_badge_radius, range: 0...12, enabled: !isConcentric)
             sliderRow("上下边距", value: $config.candidate_padding_v, range: 0...16)
             sliderRow("左右边距", value: $config.candidate_padding_h, range: 0...24)
-            sliderRow("格内边距", value: $config.candidate_cell_padding, range: 0...16)
+
+            Text("候选格与徽章圆角按同心规则由面板圆角减去上下边距派生（保底 2 pt），不单独调节。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
 
             // 面板圆角真实可绘上限取决于面板高度，由宿主按几何夹取，此处不做二次夹取以免冲突。
             HStack {
                 Button("恢复默认外观（对齐 v0.26.0 观感）") {
                     config.candidate_material = "vibrancy"
-                    config.candidate_radius_coupling = "independent"
                     config.candidate_panel_radius = 11.0
-                    config.candidate_cell_radius = 6.0
-                    config.candidate_badge_radius = 5.0
                     config.candidate_padding_v = 7.0
                     config.candidate_padding_h = 10.0
-                    config.candidate_cell_padding = 7.0
                 }
                 Spacer()
             }
@@ -1167,18 +1151,16 @@ private struct CandidateAppearanceControls: View {
     private func sliderRow(
         _ title: String,
         value: Binding<Double>,
-        range: ClosedRange<Double>,
-        enabled: Bool = true
+        range: ClosedRange<Double>
     ) -> some View {
         HStack(spacing: 8) {
             Text(title)
                 .font(.callout)
                 .frame(width: 72, alignment: .leading)
             Slider(value: value, in: range, step: 0.5)
-                .disabled(!enabled)
             Text(String(format: "%.1f", value.wrappedValue))
                 .font(.callout.monospacedDigit())
-                .foregroundStyle(enabled ? .primary : .secondary)
+                .foregroundStyle(.primary)
                 .frame(width: 34, alignment: .trailing)
         }
     }

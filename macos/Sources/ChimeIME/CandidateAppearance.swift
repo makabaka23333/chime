@@ -12,13 +12,9 @@ enum CandidateAppearance {
     static func make(from config: ChimeConfigDTO) -> PanelAppearance {
         PanelAppearance(
             material: CandidateMaterialKind(rawValue: config.candidate_material) ?? .vibrancy,
-            coupling: RadiusCouplingKind(rawValue: config.candidate_radius_coupling) ?? .independent,
             panelRadius: CGFloat(config.candidate_panel_radius),
-            cellRadius: CGFloat(config.candidate_cell_radius),
-            badgeRadius: CGFloat(config.candidate_badge_radius),
             paddingV: CGFloat(config.candidate_padding_v),
-            paddingH: CGFloat(config.candidate_padding_h),
-            cellPadding: CGFloat(config.candidate_cell_padding)
+            paddingH: CGFloat(config.candidate_padding_h)
         )
     }
 }

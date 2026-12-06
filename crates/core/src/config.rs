@@ -64,17 +64,6 @@ pub enum CandidateMaterial {
     Glass,
 }
 
-/// How the inner corner radii relate to the panel radius.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CandidateRadiusCoupling {
-    /// Panel, cell and badge radii are dialed separately (matches the shipped v0.26.0 look).
-    #[default]
-    Independent,
-    /// `r_inner = r_panel - inset`, the Apple HIG concentric-arc rule; inset is the padding itself.
-    Concentric,
-}
-
 /// Modifier shortcut used to toggle inline Chinese/English mode inside Chime (aligned with Sogou &
 /// Doubao).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -221,27 +210,16 @@ pub struct ChimeConfig {
     /// Backdrop material of the candidate panel and mode HUD (`vibrancy`, `glass`).
     #[serde(default)]
     pub candidate_material: CandidateMaterial,
-    /// Relationship between the panel radius and the inner cell/badge radii.
-    #[serde(default)]
-    pub candidate_radius_coupling: CandidateRadiusCoupling,
-    /// Corner radius of the candidate panel in points (`0..=24`).
+    /// Corner radius of the candidate panel in points (`0..=24`). Inner cell and badge radii are
+    /// always derived from it by the concentric-arc rule, so they are not separately dialed.
     #[serde(default = "default_candidate_panel_radius")]
     pub candidate_panel_radius: f64,
-    /// Corner radius of a candidate cell in points (`0..=16`).
-    #[serde(default = "default_candidate_cell_radius")]
-    pub candidate_cell_radius: f64,
-    /// Corner radius of a badge or small button in points (`0..=12`).
-    #[serde(default = "default_candidate_badge_radius")]
-    pub candidate_badge_radius: f64,
     /// Padding above and below the candidate row in points (`0..=16`).
     #[serde(default = "default_candidate_padding_v")]
     pub candidate_padding_v: f64,
     /// Padding on the left and right of the candidate row in points (`0..=24`).
     #[serde(default = "default_candidate_padding_h")]
     pub candidate_padding_h: f64,
-    /// Padding between the candidate text and its own cell in points (`0..=16`).
-    #[serde(default = "default_candidate_cell_padding")]
-    pub candidate_cell_padding: f64,
     /// Automatically check static `releases-manifest.json` once every 24h for app/pack updates
     /// (read-only HTTPS GET, zero telemetry or device identifiers).
     #[serde(default = "default_true")]
@@ -310,24 +288,12 @@ const fn default_candidate_panel_radius() -> f64 {
     11.0
 }
 
-const fn default_candidate_cell_radius() -> f64 {
-    6.0
-}
-
-const fn default_candidate_badge_radius() -> f64 {
-    5.0
-}
-
 const fn default_candidate_padding_v() -> f64 {
     7.0
 }
 
 const fn default_candidate_padding_h() -> f64 {
     10.0
-}
-
-const fn default_candidate_cell_padding() -> f64 {
-    7.0
 }
 
 const fn default_tier2_margin() -> f32 {
@@ -361,13 +327,9 @@ impl Default for ChimeConfig {
             candidate_layout: CandidateLayout::Horizontal,
             candidate_theme: CandidateTheme::System,
             candidate_material: CandidateMaterial::Vibrancy,
-            candidate_radius_coupling: CandidateRadiusCoupling::Independent,
             candidate_panel_radius: 11.0,
-            candidate_cell_radius: 6.0,
-            candidate_badge_radius: 5.0,
             candidate_padding_v: 7.0,
             candidate_padding_h: 10.0,
-            candidate_cell_padding: 7.0,
             auto_check_updates: true,
             network_proxy: String::new(),
             date_time_shortcuts: true,
@@ -396,11 +358,8 @@ impl ChimeConfig {
         clean.candidate_font_size = clean.candidate_font_size.clamp(13, 28);
         clean.network_proxy = clean.network_proxy.trim().to_string();
         clean.candidate_panel_radius = clean.candidate_panel_radius.clamp(0.0, 24.0);
-        clean.candidate_cell_radius = clean.candidate_cell_radius.clamp(0.0, 16.0);
-        clean.candidate_badge_radius = clean.candidate_badge_radius.clamp(0.0, 12.0);
         clean.candidate_padding_v = clean.candidate_padding_v.clamp(0.0, 16.0);
         clean.candidate_padding_h = clean.candidate_padding_h.clamp(0.0, 24.0);
-        clean.candidate_cell_padding = clean.candidate_cell_padding.clamp(0.0, 16.0);
         clean.tier2_margin_threshold = clean.tier2_margin_threshold.clamp(0.5, 10.0);
         clean.tier2_alpha = clean.tier2_alpha.clamp(0.0, 1.0);
         clean.voice.max_record_secs = clean.voice.max_record_secs.clamp(10, 1800);
@@ -525,16 +484,9 @@ output_style = "unknown_mode"
     fn test_candidate_appearance_defaults_preserve_v0_26_0_look() -> Result<(), ConfigError> {
         let cfg = ChimeConfig::from_toml_str("")?;
         assert_eq!(cfg.candidate_material, CandidateMaterial::Vibrancy);
-        assert_eq!(
-            cfg.candidate_radius_coupling,
-            CandidateRadiusCoupling::Independent
-        );
         assert!((cfg.candidate_panel_radius - 11.0).abs() < f64::EPSILON);
-        assert!((cfg.candidate_cell_radius - 6.0).abs() < f64::EPSILON);
-        assert!((cfg.candidate_badge_radius - 5.0).abs() < f64::EPSILON);
         assert!((cfg.candidate_padding_v - 7.0).abs() < f64::EPSILON);
         assert!((cfg.candidate_padding_h - 10.0).abs() < f64::EPSILON);
-        assert!((cfg.candidate_cell_padding - 7.0).abs() < f64::EPSILON);
         Ok(())
     }
 
@@ -543,35 +495,40 @@ output_style = "unknown_mode"
         let parsed = ChimeConfig::from_toml_str(
             r#"
 candidate_material = "glass"
-candidate_radius_coupling = "concentric"
 candidate_panel_radius = 14.0
 candidate_padding_v = 9.5
 "#,
         )?;
         assert_eq!(parsed.candidate_material, CandidateMaterial::Glass);
-        assert_eq!(
-            parsed.candidate_radius_coupling,
-            CandidateRadiusCoupling::Concentric
-        );
         assert!((parsed.candidate_panel_radius - 14.0).abs() < f64::EPSILON);
         assert!((parsed.candidate_padding_v - 9.5).abs() < f64::EPSILON);
 
         let clamped = ChimeConfig::from_toml_str(
             r#"
 candidate_panel_radius = 999.0
-candidate_cell_radius = -4.0
-candidate_badge_radius = 500.0
 candidate_padding_v = 99.0
 candidate_padding_h = -12.0
-candidate_cell_padding = 80.0
 "#,
         )?;
         assert!((clamped.candidate_panel_radius - 24.0).abs() < f64::EPSILON);
-        assert!((clamped.candidate_cell_radius - 0.0).abs() < f64::EPSILON);
-        assert!((clamped.candidate_badge_radius - 12.0).abs() < f64::EPSILON);
         assert!((clamped.candidate_padding_v - 16.0).abs() < f64::EPSILON);
         assert!((clamped.candidate_padding_h - 0.0).abs() < f64::EPSILON);
-        assert!((clamped.candidate_cell_padding - 16.0).abs() < f64::EPSILON);
+        Ok(())
+    }
+
+    /// Pre-0.32 configs still carry the retired dials; loading must ignore them, not fail.
+    #[test]
+    fn test_candidate_appearance_ignores_retired_keys() -> Result<(), ConfigError> {
+        let legacy = ChimeConfig::from_toml_str(
+            r#"
+candidate_radius_coupling = "concentric"
+candidate_cell_radius = 6.0
+candidate_badge_radius = 5.0
+candidate_cell_padding = 7.0
+candidate_panel_radius = 15.0
+"#,
+        )?;
+        assert!((legacy.candidate_panel_radius - 15.0).abs() < f64::EPSILON);
         Ok(())
     }
 
@@ -580,21 +537,15 @@ candidate_cell_padding = 80.0
     fn test_candidate_appearance_survives_json_round_trip() {
         let mut cfg = ChimeConfig::default();
         cfg.candidate_material = CandidateMaterial::Glass;
-        cfg.candidate_radius_coupling = CandidateRadiusCoupling::Concentric;
         cfg.candidate_panel_radius = 16.0;
         cfg.candidate_padding_h = 12.5;
 
         let json = serde_json::to_string(&cfg).expect("serialize");
         let back: ChimeConfig = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(back.candidate_material, CandidateMaterial::Glass);
-        assert_eq!(
-            back.candidate_radius_coupling,
-            CandidateRadiusCoupling::Concentric
-        );
         assert!((back.candidate_panel_radius - 16.0).abs() < f64::EPSILON);
         assert!((back.candidate_padding_h - 12.5).abs() < f64::EPSILON);
         assert!(json.contains("\"candidate_material\":\"glass\""));
-        assert!(json.contains("\"candidate_radius_coupling\":\"concentric\""));
     }
 
     /// A hand-edited TOML with an unknown variant must not break config loading for the whole file.
