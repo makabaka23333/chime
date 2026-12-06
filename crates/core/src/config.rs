@@ -60,7 +60,8 @@ pub enum CandidateMaterial {
     /// `NSVisualEffectView` translucency; renders on every supported macOS release (default).
     #[default]
     Vibrancy,
-    /// `NSGlassEffectView` Liquid Glass; the macOS host degrades to [`Self::Vibrancy`] below macOS 26.
+    /// `NSGlassEffectView` Liquid Glass; the macOS host degrades to [`Self::Vibrancy`] below macOS
+    /// 26.
     Glass,
 }
 
@@ -532,7 +533,8 @@ candidate_panel_radius = 15.0
         Ok(())
     }
 
-    // The FFI boundary round-trips the whole struct through `serde_json`, so the fields must survive it.
+    // The FFI boundary round-trips the whole struct through `serde_json`, so the fields must
+    // survive it.
     #[test]
     fn test_candidate_appearance_survives_json_round_trip() {
         let mut cfg = ChimeConfig::default();
