@@ -1122,10 +1122,6 @@ private struct CandidateAppearanceControls: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("背景材质与圆角（v0.27.0 起可由用户微调）")
-                .font(.subheadline)
-                .foregroundStyle(.secondary)
-
             Picker("候选栏材质", selection: $config.candidate_material) {
                 Text("毛玻璃").tag("vibrancy")
                 Text("液态玻璃").tag("glass").disabled(!glassSupported)
@@ -1150,17 +1146,6 @@ private struct CandidateAppearanceControls: View {
             Text("候选格与徽章圆角按同心规则由面板圆角减去上下边距派生，不单独调节。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
-
-            // 面板圆角真实可绘上限取决于面板高度，由宿主按几何夹取，此处不做二次夹取以免冲突。
-            HStack {
-                Button("恢复默认外观（对齐 v0.26.0 观感）") {
-                    config.candidate_material = "vibrancy"
-                    config.candidate_panel_radius = 11.0
-                    config.candidate_padding_v = 7.0
-                    config.candidate_padding_h = 10.0
-                }
-                Spacer()
-            }
         }
         // 字号或边距改变会移动上限；把已存值夹回新上限，滑杆才不显示一个画不出的数。
         .onChange(of: config) { _, _ in
