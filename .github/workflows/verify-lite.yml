@@ -17,9 +17,9 @@ jobs:
     # the glass symbol is weak-linked and the app still installs on macOS 14+.
     runs-on: macos-26
     env:
-      UPSTREAM_LITE_URL: https://github.com/tyrchen/chime/releases/download/v0.32.0/Chime-app-v0.32.0-macos-arm64.zip
-      # From the v0.32.0 Release API `digest` field; the shasum check below is the real gate.
-      UPSTREAM_LITE_SHA256: b539883ebe6dea64da63cae3f4aa213b159a0d168283d8ded5bb2ef4f6bba79d
+      UPSTREAM_LITE_URL: https://github.com/tyrchen/chime/releases/download/v0.34.0/Chime-app-v0.34.0-macos-arm64.zip
+      # From the v0.34.0 Release API `digest` field; the shasum check below is the real gate.
+      UPSTREAM_LITE_SHA256: 36b0abbe4071dded5351b1773fe46ff51d7935440d1685ba25456d40ab4ee3ca
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
