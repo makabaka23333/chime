@@ -1111,6 +1111,15 @@ private struct CandidateAppearanceControls: View {
         )
     }
 
+    /// 面板圆角的可绘上限：圆弧不能超过面板高度的一半，与宿主同一公式。详见 docs/candidate-corner-geometry.md
+    private var panelRadiusCap: Double {
+        let cellHeight = CandidateAppearance.cellHeight(fontSize: CGFloat(config.candidate_font_size))
+        return CandidateAppearance.clampedRadius(
+            24,
+            height: cellHeight + 2 * CGFloat(config.candidate_padding_v)
+        )
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             Text("背景材质与圆角（v0.27.0 起可由用户微调）")
@@ -1134,11 +1143,11 @@ private struct CandidateAppearanceControls: View {
                     .foregroundStyle(.secondary)
             }
 
-            sliderRow("面板圆角", value: $config.candidate_panel_radius, range: 0...24)
+            sliderRow("面板圆角", value: $config.candidate_panel_radius, range: 0...panelRadiusCap)
             sliderRow("上下边距", value: $config.candidate_padding_v, range: 0...16)
             sliderRow("左右边距", value: $config.candidate_padding_h, range: 0...24)
 
-            Text("候选格与徽章圆角按同心规则由面板圆角减去上下边距派生（保底 2 pt），不单独调节。")
+            Text("候选格与徽章圆角按同心规则由面板圆角减去上下边距派生，不单独调节。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
 
@@ -1151,6 +1160,13 @@ private struct CandidateAppearanceControls: View {
                     config.candidate_padding_h = 10.0
                 }
                 Spacer()
+            }
+        }
+        // 字号或边距改变会移动上限；把已存值夹回新上限，滑杆才不显示一个画不出的数。
+        .onChange(of: config) { _, _ in
+            let cap = panelRadiusCap
+            if config.candidate_panel_radius > cap {
+                config.candidate_panel_radius = cap
             }
         }
         .padding(.top, 4)
