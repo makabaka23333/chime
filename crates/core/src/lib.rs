@@ -45,8 +45,8 @@ use thiserror::Error;
 
 pub use crate::{
     config::{
-        CandidateLayout, CandidateTheme, ChimeConfig, ConfigError, EnglishToggleKey,
-        ShiftCommitMode,
+        CandidateLayout, CandidateMaterial, CandidateTheme, ChimeConfig, ConfigError,
+        EnglishToggleKey, ShiftCommitMode,
     },
     key::{KeyEvent, VirtualKey},
     metrics::{RuntimeCounters, RuntimeCountersSnapshot},
