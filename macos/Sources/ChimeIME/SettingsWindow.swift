@@ -321,6 +321,18 @@ struct ChimeSettingsView: View {
                     let activePalette = CandidateThemePalette.resolve(config.candidate_theme)
                     let previewFont = CGFloat(min(22, max(13, config.candidate_font_size)))
                     let previewItems = ["清风", "轻风", "清丰", "青峰", "晴风"]
+                    // 预览与宿主共用同一个 cornerStyle，圆角才不可能对不上。
+                    let previewCellHeight = CandidateAppearance.cellHeight(fontSize: previewFont)
+                    let previewCorners = CandidateAppearance.cornerStyle(
+                        panelRadius: config.candidate_panel_radius,
+                        paddingV: config.candidate_padding_v,
+                        cellHeight: previewCellHeight,
+                        continuous: true
+                    )
+                    let previewCellRadius = previewCorners.cellRadius
+                    let previewPanelRadius = previewCorners.panelRadius
+                    // 格内边距随字号缩放，与宿主 buildCandidateCell 同源。
+                    let previewCellInset = max(7.0, round(previewFont * 0.45))
                     HStack(spacing: 6) {
                         ForEach(Array(previewItems.enumerated()), id: \.offset) { idx, word in
                             HStack(spacing: 3) {
@@ -331,18 +343,18 @@ struct ChimeSettingsView: View {
                                     .font(.system(size: previewFont, weight: idx == 0 ? .semibold : .regular))
                                     .foregroundStyle(Color(nsColor: idx == 0 ? activePalette.selectedPrimaryText : activePalette.primaryText))
                             }
-                            .padding(.horizontal, 7)
+                            .padding(.horizontal, previewCellInset)
                             .padding(.vertical, 4)
                             .background(
-                                RoundedRectangle(cornerRadius: 6)
+                                RoundedRectangle(cornerRadius: previewCellRadius)
                                     .fill(Color(nsColor: idx == 0 ? activePalette.selectedBackground : activePalette.normalBackground))
                             )
                         }
                     }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 7)
+                    .padding(.horizontal, config.candidate_padding_h)
+                    .padding(.vertical, config.candidate_padding_v)
                     .background(
-                        RoundedRectangle(cornerRadius: 10)
+                        RoundedRectangle(cornerRadius: previewPanelRadius)
                             .fill(
                                 (activePalette == .system || activePalette == .appleNative)
                                     ? Color(nsColor: .windowBackgroundColor).opacity(0.92)
@@ -350,12 +362,14 @@ struct ChimeSettingsView: View {
                             )
                     )
                     .overlay(
-                        RoundedRectangle(cornerRadius: 10)
+                        RoundedRectangle(cornerRadius: previewPanelRadius)
                             .stroke(Color(nsColor: activePalette.borderColor), lineWidth: 0.75)
                     )
                     .shadow(color: .black.opacity(0.06), radius: 4, y: 1)
                     .padding(.top, 2)
                 }
+
+                CandidateAppearanceControls(config: $config)
 
                 Picker("候选栏排列方向", selection: $config.candidate_layout) {
                     Text("横排单行（按下键 ↓ 可展开 5×5 面板）").tag("horizontal")
@@ -1083,6 +1097,79 @@ struct ChimeSettingsView: View {
             } catch {
                 syncStatusMessage = "读取同步文件失败：\(error.localizedDescription)"
             }
+        }
+    }
+}
+
+/// Material, panel radius and paddings for the floating candidate bar.
+private struct CandidateAppearanceControls: View {
+    @Binding var config: ChimeConfigDTO
+
+    private var glassSupported: Bool {
+        ProcessInfo.processInfo.isOperatingSystemAtLeast(
+            OperatingSystemVersion(majorVersion: 26, minorVersion: 0, patchVersion: 0)
+        )
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("背景材质与圆角（v0.27.0 起可由用户微调）")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+
+            Picker("候选栏材质", selection: $config.candidate_material) {
+                Text("毛玻璃").tag("vibrancy")
+                Text("液态玻璃").tag("glass").disabled(!glassSupported)
+            }
+            .pickerStyle(.segmented)
+
+            if !glassSupported {
+                Text("液态玻璃需 macOS 26 或更高版本；当前系统下宿主自动回退为毛玻璃。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else {
+                // 实测：NSGlassEffectView 仅有 style 两档，浓度与折射由 WindowServer 全局施加，无应用内数值参数。
+                Text("液态玻璃的浓度与折射跟随系统外观设置，应用内无数值参数。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            sliderRow("面板圆角", value: $config.candidate_panel_radius, range: 0...24)
+            sliderRow("上下边距", value: $config.candidate_padding_v, range: 0...16)
+            sliderRow("左右边距", value: $config.candidate_padding_h, range: 0...24)
+
+            Text("候选格与徽章圆角按同心规则由面板圆角减去上下边距派生（保底 2 pt），不单独调节。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+
+            // 面板圆角真实可绘上限取决于面板高度，由宿主按几何夹取，此处不做二次夹取以免冲突。
+            HStack {
+                Button("恢复默认外观（对齐 v0.26.0 观感）") {
+                    config.candidate_material = "vibrancy"
+                    config.candidate_panel_radius = 11.0
+                    config.candidate_padding_v = 7.0
+                    config.candidate_padding_h = 10.0
+                }
+                Spacer()
+            }
+        }
+        .padding(.top, 4)
+    }
+
+    private func sliderRow(
+        _ title: String,
+        value: Binding<Double>,
+        range: ClosedRange<Double>
+    ) -> some View {
+        HStack(spacing: 8) {
+            Text(title)
+                .font(.callout)
+                .frame(width: 72, alignment: .leading)
+            Slider(value: value, in: range, step: 0.5)
+            Text(String(format: "%.1f", value.wrappedValue))
+                .font(.callout.monospacedDigit())
+                .foregroundStyle(.primary)
+                .frame(width: 34, alignment: .trailing)
         }
     }
 }

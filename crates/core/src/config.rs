@@ -53,6 +53,18 @@ pub enum CandidateTheme {
     InkSlate,
 }
 
+/// Backdrop material of the floating candidate panel and mode HUD.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CandidateMaterial {
+    /// `NSVisualEffectView` translucency; renders on every supported macOS release (default).
+    #[default]
+    Vibrancy,
+    /// `NSGlassEffectView` Liquid Glass; the macOS host degrades to [`Self::Vibrancy`] below macOS
+    /// 26.
+    Glass,
+}
+
 /// Modifier shortcut used to toggle inline Chinese/English mode inside Chime (aligned with Sogou &
 /// Doubao).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -196,6 +208,19 @@ pub struct ChimeConfig {
     /// `rice_paper`, `sakura_mist`, `ink_slate`).
     #[serde(default)]
     pub candidate_theme: CandidateTheme,
+    /// Backdrop material of the candidate panel and mode HUD (`vibrancy`, `glass`).
+    #[serde(default)]
+    pub candidate_material: CandidateMaterial,
+    /// Corner radius of the candidate panel in points (`0..=24`). Inner cell and badge radii are
+    /// always derived from it by the concentric-arc rule, so they are not separately dialed.
+    #[serde(default = "default_candidate_panel_radius")]
+    pub candidate_panel_radius: f64,
+    /// Padding above and below the candidate row in points (`0..=16`).
+    #[serde(default = "default_candidate_padding_v")]
+    pub candidate_padding_v: f64,
+    /// Padding on the left and right of the candidate row in points (`0..=24`).
+    #[serde(default = "default_candidate_padding_h")]
+    pub candidate_padding_h: f64,
     /// Automatically check static `releases-manifest.json` once every 24h for app/pack updates
     /// (read-only HTTPS GET, zero telemetry or device identifiers).
     #[serde(default = "default_true")]
@@ -260,6 +285,18 @@ const fn default_candidate_font_size() -> u32 {
     15
 }
 
+const fn default_candidate_panel_radius() -> f64 {
+    11.0
+}
+
+const fn default_candidate_padding_v() -> f64 {
+    7.0
+}
+
+const fn default_candidate_padding_h() -> f64 {
+    10.0
+}
+
 const fn default_tier2_margin() -> f32 {
     2.2
 }
@@ -290,6 +327,10 @@ impl Default for ChimeConfig {
             candidate_font_size: 15,
             candidate_layout: CandidateLayout::Horizontal,
             candidate_theme: CandidateTheme::System,
+            candidate_material: CandidateMaterial::Vibrancy,
+            candidate_panel_radius: 11.0,
+            candidate_padding_v: 7.0,
+            candidate_padding_h: 10.0,
             auto_check_updates: true,
             network_proxy: String::new(),
             date_time_shortcuts: true,
@@ -308,22 +349,34 @@ impl Default for ChimeConfig {
 }
 
 impl ChimeConfig {
+    /// Returns a copy with every user-editable numeric value clamped into its supported range.
+    ///
+    /// Radii are clamped loosely on purpose: the drawable ceiling depends on the live panel height,
+    /// which only the macOS host knows, so the Swift layer re-clamps against the real geometry.
+    fn normalized(&self) -> Self {
+        let mut clean = self.clone();
+        clean.page_size = clean.page_size.clamp(3, 9);
+        clean.candidate_font_size = clean.candidate_font_size.clamp(13, 28);
+        clean.network_proxy = clean.network_proxy.trim().to_string();
+        clean.candidate_panel_radius = clean.candidate_panel_radius.clamp(0.0, 24.0);
+        clean.candidate_padding_v = clean.candidate_padding_v.clamp(0.0, 16.0);
+        clean.candidate_padding_h = clean.candidate_padding_h.clamp(0.0, 24.0);
+        clean.tier2_margin_threshold = clean.tier2_margin_threshold.clamp(0.5, 10.0);
+        clean.tier2_alpha = clean.tier2_alpha.clamp(0.0, 1.0);
+        clean.voice.max_record_secs = clean.voice.max_record_secs.clamp(10, 1800);
+        clean.voice.output_style = normalize_voice_output_style(&clean.voice.output_style);
+        clean.voice.custom_fillers = clean.voice.custom_fillers.trim().to_string();
+        clean
+    }
+
     /// Parses configuration from a TOML string.
     ///
     /// # Errors
     ///
     /// Returns [`ConfigError::TomlDe`] if the string is not valid TOML.
     pub fn from_toml_str(raw: &str) -> Result<Self, ConfigError> {
-        let mut cfg: Self = toml::from_str(raw)?;
-        cfg.page_size = cfg.page_size.clamp(3, 9);
-        cfg.candidate_font_size = cfg.candidate_font_size.clamp(13, 28);
-        cfg.network_proxy = cfg.network_proxy.trim().to_string();
-        cfg.tier2_margin_threshold = cfg.tier2_margin_threshold.clamp(0.5, 10.0);
-        cfg.tier2_alpha = cfg.tier2_alpha.clamp(0.0, 1.0);
-        cfg.voice.max_record_secs = cfg.voice.max_record_secs.clamp(10, 1800);
-        cfg.voice.output_style = normalize_voice_output_style(&cfg.voice.output_style);
-        cfg.voice.custom_fillers = cfg.voice.custom_fillers.trim().to_string();
-        Ok(cfg)
+        let cfg: Self = toml::from_str(raw)?;
+        Ok(cfg.normalized())
     }
 
     /// Loads `config.toml` from `path`, or writes and returns [`Self::default()`] if absent.
@@ -351,15 +404,7 @@ impl ChimeConfig {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let mut clean = self.clone();
-        clean.page_size = clean.page_size.clamp(3, 9);
-        clean.candidate_font_size = clean.candidate_font_size.clamp(13, 28);
-        clean.network_proxy = clean.network_proxy.trim().to_string();
-        clean.tier2_margin_threshold = clean.tier2_margin_threshold.clamp(0.5, 10.0);
-        clean.tier2_alpha = clean.tier2_alpha.clamp(0.0, 1.0);
-        clean.voice.max_record_secs = clean.voice.max_record_secs.clamp(10, 1800);
-        clean.voice.output_style = normalize_voice_output_style(&clean.voice.output_style);
-        clean.voice.custom_fillers = clean.voice.custom_fillers.trim().to_string();
+        let clean = self.normalized();
         let encoded = toml::to_string_pretty(&clean)?;
         std::fs::write(path, encoded)?;
         Ok(())
@@ -433,6 +478,103 @@ output_style = "unknown_mode"
 "#,
         )?;
         assert_eq!(voice_fallback.voice.output_style, "light_clean");
+        Ok(())
+    }
+
+    #[test]
+    fn test_candidate_appearance_defaults_preserve_v0_26_0_look() -> Result<(), ConfigError> {
+        let cfg = ChimeConfig::from_toml_str("")?;
+        assert_eq!(cfg.candidate_material, CandidateMaterial::Vibrancy);
+        assert!((cfg.candidate_panel_radius - 11.0).abs() < f64::EPSILON);
+        assert!((cfg.candidate_padding_v - 7.0).abs() < f64::EPSILON);
+        assert!((cfg.candidate_padding_h - 10.0).abs() < f64::EPSILON);
+        Ok(())
+    }
+
+    #[test]
+    fn test_candidate_appearance_parses_and_clamps() -> Result<(), ConfigError> {
+        let parsed = ChimeConfig::from_toml_str(
+            r#"
+candidate_material = "glass"
+candidate_panel_radius = 14.0
+candidate_padding_v = 9.5
+"#,
+        )?;
+        assert_eq!(parsed.candidate_material, CandidateMaterial::Glass);
+        assert!((parsed.candidate_panel_radius - 14.0).abs() < f64::EPSILON);
+        assert!((parsed.candidate_padding_v - 9.5).abs() < f64::EPSILON);
+
+        let clamped = ChimeConfig::from_toml_str(
+            r#"
+candidate_panel_radius = 999.0
+candidate_padding_v = 99.0
+candidate_padding_h = -12.0
+"#,
+        )?;
+        assert!((clamped.candidate_panel_radius - 24.0).abs() < f64::EPSILON);
+        assert!((clamped.candidate_padding_v - 16.0).abs() < f64::EPSILON);
+        assert!((clamped.candidate_padding_h - 0.0).abs() < f64::EPSILON);
+        Ok(())
+    }
+
+    /// Pre-0.32 configs still carry the retired dials; loading must ignore them, not fail.
+    #[test]
+    fn test_candidate_appearance_ignores_retired_keys() -> Result<(), ConfigError> {
+        let legacy = ChimeConfig::from_toml_str(
+            r#"
+candidate_radius_coupling = "concentric"
+candidate_cell_radius = 6.0
+candidate_badge_radius = 5.0
+candidate_cell_padding = 7.0
+candidate_panel_radius = 15.0
+"#,
+        )?;
+        assert!((legacy.candidate_panel_radius - 15.0).abs() < f64::EPSILON);
+        Ok(())
+    }
+
+    // The FFI boundary round-trips the whole struct through `serde_json`, so the fields must
+    // survive it.
+    #[test]
+    fn test_candidate_appearance_survives_json_round_trip() {
+        let mut cfg = ChimeConfig::default();
+        cfg.candidate_material = CandidateMaterial::Glass;
+        cfg.candidate_panel_radius = 16.0;
+        cfg.candidate_padding_h = 12.5;
+
+        let json = serde_json::to_string(&cfg).expect("serialize");
+        let back: ChimeConfig = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(back.candidate_material, CandidateMaterial::Glass);
+        assert!((back.candidate_panel_radius - 16.0).abs() < f64::EPSILON);
+        assert!((back.candidate_padding_h - 12.5).abs() < f64::EPSILON);
+        assert!(json.contains("\"candidate_material\":\"glass\""));
+    }
+
+    /// A hand-edited TOML with an unknown variant must not break config loading for the whole file.
+    #[test]
+    fn test_candidate_appearance_rejects_unknown_variant() {
+        let bad = ChimeConfig::from_toml_str("candidate_material = \"neon_glass\"\n");
+        assert!(
+            bad.is_err(),
+            "unknown material variant should fail to parse"
+        );
+    }
+
+    #[test]
+    fn test_save_and_reload_round_trips_appearance() -> Result<(), ConfigError> {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.toml");
+
+        let mut cfg = ChimeConfig::default();
+        cfg.candidate_material = CandidateMaterial::Glass;
+        cfg.candidate_panel_radius = 13.0;
+        cfg.candidate_padding_v = 4.0;
+        cfg.save(&path)?;
+
+        let reloaded = ChimeConfig::load_or_init(&path)?;
+        assert_eq!(reloaded, cfg);
+        assert_eq!(reloaded.candidate_material, CandidateMaterial::Glass);
+        assert!((reloaded.candidate_panel_radius - 13.0).abs() < f64::EPSILON);
         Ok(())
     }
 }
