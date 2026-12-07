@@ -275,14 +275,7 @@ public final class CandidatePanel: NSPanel {
 
     /// Cell and badge radii are clamped against real heights, which only the last render knows.
     private func recomputeCornerStyle() {
-        cornerStyle = CornerStyle(
-            cellRadius: backdrop.resolvedCellRadius(cellHeight: lastCellHeight),
-            badgeRadius: backdrop.resolvedBadgeRadius(
-                cellHeight: lastCellHeight,
-                badgeHeight: CandidateAppearance.badgeHeight
-            ),
-            continuous: chromeAppearance.continuousCorners
-        )
+        cornerStyle = backdrop.resolvedCornerStyle(cellHeight: lastCellHeight)
     }
 
     /// Re-derives the window frame from the current content, keeping the glass edge where the

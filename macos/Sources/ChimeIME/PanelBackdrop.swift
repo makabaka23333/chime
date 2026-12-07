@@ -193,31 +193,17 @@ public final class PanelBackdrop {
 
     // MARK: - Resolved geometry (read-only; clamping is never written back)
 
+    /// 紧凑单行时等于 cellHeight + paddingV*2，与 cornerStyle 同基准，故同弧。
     public func resolvedPanelRadius(contentHeight: CGFloat) -> CGFloat {
-        // Glass has no `cornerCurve` and draws its own continuous shape, so its budget stays height/2.
-        CandidateAppearance.clampedRadius(
-            appearance.panelRadius,
-            height: contentHeight,
-            continuous: backdropKind != .glass && appearance.continuousCorners
-        )
+        CandidateAppearance.clampedRadius(appearance.panelRadius, height: contentHeight)
     }
 
-    public func resolvedCellRadius(cellHeight: CGFloat) -> CGFloat {
-        // Derived radii read the dialed panel radius, never the height-clamped one.
-        CandidateAppearance.cellRadius(
+    /// 建视图时窗口 frame 尚不存在，面板高度只能由 cellHeight 推。
+    func resolvedCornerStyle(cellHeight: CGFloat) -> CornerStyle {
+        CandidateAppearance.cornerStyle(
             panelRadius: appearance.panelRadius,
             paddingV: appearance.paddingV,
             cellHeight: cellHeight,
-            continuous: appearance.continuousCorners
-        )
-    }
-
-    public func resolvedBadgeRadius(cellHeight: CGFloat, badgeHeight: CGFloat) -> CGFloat {
-        CandidateAppearance.badgeRadius(
-            panelRadius: appearance.panelRadius,
-            paddingV: appearance.paddingV,
-            cellHeight: cellHeight,
-            badgeHeight: badgeHeight,
             continuous: appearance.continuousCorners
         )
     }

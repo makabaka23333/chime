@@ -321,22 +321,16 @@ struct ChimeSettingsView: View {
                     let activePalette = CandidateThemePalette.resolve(config.candidate_theme)
                     let previewFont = CGFloat(min(22, max(13, config.candidate_font_size)))
                     let previewItems = ["清风", "轻风", "清丰", "青峰", "晴风"]
-                    // 圆角必须过宿主的同一套高度夹取，否则预览画出的圆角约是实际的两倍。
+                    // 预览与宿主共用同一个 cornerStyle，圆角才不可能对不上。
                     let previewCellHeight = CandidateAppearance.cellHeight(fontSize: previewFont)
-                    let previewCellRadius = CandidateAppearance.cellRadius(
+                    let previewCorners = CandidateAppearance.cornerStyle(
                         panelRadius: config.candidate_panel_radius,
                         paddingV: config.candidate_padding_v,
-                        cellHeight: previewCellHeight
+                        cellHeight: previewCellHeight,
+                        continuous: true
                     )
-                    let previewGlass = config.candidate_material == "glass"
-                        && ProcessInfo.processInfo.isOperatingSystemAtLeast(
-                            OperatingSystemVersion(majorVersion: 26, minorVersion: 0, patchVersion: 0)
-                        )
-                    let previewPanelRadius = CandidateAppearance.clampedRadius(
-                        config.candidate_panel_radius,
-                        height: previewCellHeight + 2 * config.candidate_padding_v,
-                        continuous: !previewGlass
-                    )
+                    let previewCellRadius = previewCorners.cellRadius
+                    let previewPanelRadius = previewCorners.panelRadius
                     // 格内边距随字号缩放，与宿主 buildCandidateCell 同源。
                     let previewCellInset = max(7.0, round(previewFont * 0.45))
                     HStack(spacing: 6) {

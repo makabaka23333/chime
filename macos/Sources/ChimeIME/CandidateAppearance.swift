@@ -9,9 +9,6 @@ enum CandidateAppearance {
     /// derives the badge radius from how far it sits inside the panel edge.
     static let badgeHeight: CGFloat = 20
 
-    /// Floor for derived inner radii, so a large `paddingV` cannot collapse them to a sharp corner.
-    static let innerRadiusFloor: CGFloat = 2
-
     static func make(from config: ChimeConfigDTO) -> PanelAppearance {
         PanelAppearance(
             material: CandidateMaterialKind(rawValue: config.candidate_material) ?? .vibrancy,
@@ -21,58 +18,41 @@ enum CandidateAppearance {
         )
     }
 
-    /// An arc cannot exceed half the rect's height, and a continuous curve shoulders `factor` times
-    /// wider than the radius it is given. The settings preview and the live panel both clamp through
-    /// here; without the shared cap the preview shows roughly double the radius actually drawn.
-    static func clampedRadius(_ radius: CGFloat, height: CGFloat, continuous: Bool) -> CGFloat {
-        let factor: CGFloat = continuous ? CALayer.cornerCurveExpansionFactor(.continuous) : 1
-        let cap = floor(height / (2 * factor))
-        return min(max(0, radius), max(0, cap))
+    /// 高度预算恒为 height/2：1.5287 是沿边肩部，不是高度。详见 docs/candidate-corner-geometry.md
+    static func clampedRadius(_ radius: CGFloat, height: CGFloat) -> CGFloat {
+        min(max(0, radius), max(0, floor(height / 2)))
     }
 
     static func cellHeight(fontSize: CGFloat) -> CGFloat {
         ceil(fontSize * 1.48) + 8.0
     }
 
-    static func cellRadius(
+    /// 圆角唯一解析入口，宿主与预览共用，内层由夹取后的面板半径派生。详见 docs/candidate-corner-geometry.md
+    static func cornerStyle(
         panelRadius: CGFloat,
         paddingV: CGFloat,
         cellHeight: CGFloat,
-        continuous: Bool = true
-    ) -> CGFloat {
-        clampedRadius(
-            max(panelRadius - paddingV, innerRadiusFloor),
-            height: cellHeight,
-            continuous: continuous
-        )
-    }
-
-    static func badgeRadius(
-        panelRadius: CGFloat,
-        paddingV: CGFloat,
-        cellHeight: CGFloat,
-        badgeHeight: CGFloat,
-        continuous: Bool = true
-    ) -> CGFloat {
-        let inset = paddingV + (cellHeight - badgeHeight) / 2
-        return clampedRadius(
-            max(panelRadius - inset, innerRadiusFloor),
-            height: badgeHeight,
+        continuous: Bool
+    ) -> CornerStyle {
+        let resolvedPanel = clampedRadius(panelRadius, height: cellHeight + paddingV * 2)
+        let badgeInset = paddingV + (cellHeight - badgeHeight) / 2
+        return CornerStyle(
+            panelRadius: resolvedPanel,
+            cellRadius: clampedRadius(resolvedPanel - paddingV, height: cellHeight),
+            badgeRadius: clampedRadius(resolvedPanel - badgeInset, height: badgeHeight),
             continuous: continuous
         )
     }
 }
 
-/// Corner geometry shared by the candidate cells and the badges drawn inside them.
-///
-/// The radii come from `PanelBackdrop` so the clamp stays in one place, but the layers belong to
-/// the host, which is why the corner curve has to be applied here rather than by the backdrop.
+/// 面板与内层的圆角几何；`panelRadius` 是夹取后的值，预览借此与宿主同绘三条弧。
 struct CornerStyle {
+    let panelRadius: CGFloat
     let cellRadius: CGFloat
     let badgeRadius: CGFloat
     let continuous: Bool
 
-    static let fallback = CornerStyle(cellRadius: 6, badgeRadius: 5, continuous: true)
+    static let fallback = CornerStyle(panelRadius: 11, cellRadius: 6, badgeRadius: 5, continuous: true)
 
     func applyCell(to layer: CALayer?) {
         guard let layer else { return }
