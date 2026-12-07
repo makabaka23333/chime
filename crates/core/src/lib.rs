@@ -337,6 +337,59 @@ impl InputSession {
     }
 }
 
+/// RAM-only live screen/window/clipboard or explicit-correction entity shared across Keyboard
+/// (Stage-1 + Route A) and Voice (`PhoneticRAG` + Pass 1).
+#[derive(Debug, Clone)]
+struct LiveContextEntity {
+    surface: String,
+    compact_key: String,
+    is_ascii: bool,
+    /// Owning app bundle ID for passive screen/AX captures; empty string for explicit user
+    /// corrections (which remain globally available across apps).
+    app_bundle_id: String,
+    last_seen: Instant,
+}
+
+/// Appends `text` into a per-app RAM-only block-sliding window (`MAX_CHARS = 1200`, `20 min` TTL).
+///
+/// Crucially, this uses **block-sliding compaction** rather than per-turn FIFO trimming: the buffer
+/// grows strictly append-only up to `1200` chars (so downstream GPU KV Prefix Caching hits 100%
+/// LCP on every consecutive turn), and ONLY when exceeding `1200` chars does it drop the oldest
+/// half down to `~600` chars aligned cleanly on a `\n` turn boundary.
+fn append_block_sliding_window(
+    store: &mut HashMap<String, (String, Instant)>,
+    app_bundle_id: &str,
+    text: &str,
+) {
+    const MAX_WINDOW_CHARS: usize = 1200;
+    const COMPACT_TARGET_CHARS: usize = 600;
+    let now = Instant::now();
+    let entry = store
+        .entry(app_bundle_id.to_string())
+        .or_insert_with(|| (String::new(), now));
+    if now.saturating_duration_since(entry.1) >= Duration::from_mins(20) {
+        entry.0.clear();
+    }
+    entry.0.push_str(text);
+    let char_cnt = entry.0.chars().count();
+    if char_cnt > MAX_WINDOW_CHARS {
+        let min_drop_chars = char_cnt.saturating_sub(COMPACT_TARGET_CHARS);
+        let fallback_byte = entry
+            .0
+            .char_indices()
+            .nth(min_drop_chars)
+            .map_or(entry.0.len(), |(b, _)| b);
+        // Prefer cutting cleanly right after a `\n` turn boundary near the midpoint.
+        let cut_byte = entry.0[fallback_byte..]
+            .find('\n')
+            .map(|rel| fallback_byte + rel + 1)
+            .filter(|&b| b < entry.0.len())
+            .unwrap_or(fallback_byte);
+        entry.0.drain(..cut_byte);
+    }
+    entry.1 = now;
+}
+
 /// Core IME engine managing layered `mmap` lexicons, `SQLite` WAL user store, Stage-2 worker, and
 /// LRU sessions.
 #[derive(Debug)]
@@ -357,14 +410,19 @@ pub struct ChimeEngine {
     /// RAM-only cross-window entity hot-memory `(entity, last_committed_at)` (max 64 entries,
     /// 30-min TTL, zero disk persistence).
     recent_entities: VecDeque<(String, Instant)>,
-    /// RAM-only live screen/window/clipboard context entities `(surface, compact_key, is_ascii,
-    /// last_seen)` shared across Keyboard (Stage-1 + Route A) and Voice (`PhoneticRAG` + Pass 1).
-    /// Strictly 10-min TTL, max 64 entries, sanitized against secrets/PII, zero disk writes.
-    live_context_entities: VecDeque<(String, String, bool, Instant)>,
-    /// RAM-only per-app cross-sentence rolling committed context `(app_bundle_id -> (tail_text,
-    /// last_commit_at))` (3-min TTL) used as fallback whenever macOS AX returns empty
-    /// `left_context` (common in terminals, Electron apps, and web inputs).
+    /// RAM-only live screen/window/clipboard context entities shared across Keyboard (Stage-1 +
+    /// Route A) and Voice (`PhoneticRAG` + Pass 1). Strictly 10-min TTL, max 64 entries, sanitized
+    /// against secrets/PII, zero disk writes.
+    live_context_entities: VecDeque<LiveContextEntity>,
+    /// RAM-only per-app verified rolling committed context `(app_bundle_id -> (tail_text,
+    /// last_commit_at))` (20-min TTL, block-sliding 1,200-char cap) used as fallback whenever
+    /// macOS AX returns empty `left_context` (terminals, Electron, canvas apps).
     app_rolling_context: HashMap<String, (String, Instant)>,
+    /// RAM-only per-app unified cross-modal (keyboard + voice) block-sliding discourse history
+    /// `(app_bundle_id -> (history_text, last_commit_at))` (20-min TTL, append-only up to 1,200
+    /// chars then compacted to ~600 chars on a `\n` turn boundary for GPU KV Prefix Cache reuse).
+    /// Consumed exclusively by Pass 2 `[HISTORY]` (`v13+`); NEVER fed into Pass 1 acoustics.
+    app_discourse_history: HashMap<String, (String, Instant)>,
 }
 
 impl Default for ChimeEngine {
@@ -395,6 +453,7 @@ impl ChimeEngine {
             recent_entities: VecDeque::with_capacity(64),
             live_context_entities: VecDeque::with_capacity(64),
             app_rolling_context: HashMap::new(),
+            app_discourse_history: HashMap::new(),
         }
     }
 
@@ -436,6 +495,7 @@ impl ChimeEngine {
             recent_entities: VecDeque::with_capacity(64),
             live_context_entities: VecDeque::with_capacity(64),
             app_rolling_context: HashMap::new(),
+            app_discourse_history: HashMap::new(),
         };
         engine.reload_assets();
         Ok(engine)
@@ -681,6 +741,8 @@ impl ChimeEngine {
         self.live_context_entities.shrink_to_fit();
         self.app_rolling_context.clear();
         self.app_rolling_context.shrink_to_fit();
+        self.app_discourse_history.clear();
+        self.app_discourse_history.shrink_to_fit();
         self.user_store.trim_memory();
         #[cfg(feature = "neural-mlx")]
         if let Some(worker) = &self.async_reranker {
@@ -887,6 +949,11 @@ impl ChimeEngine {
     /// Passing an empty string explicitly clears stale `left_context` (e.g., cursor at start of
     /// field/line or after `Cmd+A/V/X/Z`) so Pangu auto-spacing never fires against stale CJK.
     pub fn sync_surrounding_context(&mut self, session_id: u64, surrounding_left: &str) {
+        let app_id = self
+            .sessions
+            .iter()
+            .find(|s| s.id == session_id)
+            .map_or_default(|s| s.app_bundle_id.clone());
         if let Some(sess) = self.sessions.iter_mut().find(|s| s.id == session_id)
             && !sess.is_composing()
         {
@@ -902,15 +969,25 @@ impl ChimeEngine {
             }
         }
         if !surrounding_left.is_empty() {
-            let _ = self.ingest_live_context_text(surrounding_left);
+            let _ = self.ingest_live_context_text_for_app(surrounding_left, &app_id);
         }
     }
 
     /// Ingests sanitized, RAM-only entities from live macOS screen context (active window title,
     /// focused document text, or newly updated non-secret clipboard snippet) into the shared
     /// cross-modal entity bus feeding BOTH Keyboard (Stage-1 + Route A) and Voice (`PhoneticRAG`).
-    /// Returns the number of entities ingested.
+    /// Automatically scopes passive captures to the currently active session's app bundle ID so
+    /// stale prose from one app never hijacks Pass 1 acoustics in another app.
     pub fn ingest_live_context_text(&mut self, raw_text: &str) -> usize {
+        let active_app_id = self
+            .sessions
+            .back()
+            .map_or_default(|s| s.app_bundle_id.clone());
+        self.ingest_live_context_text_for_app(raw_text, &active_app_id)
+    }
+
+    /// App-scoped variant of [`Self::ingest_live_context_text`].
+    pub fn ingest_live_context_text_for_app(&mut self, raw_text: &str, app_bundle_id: &str) -> usize {
         let trimmed = raw_text.trim();
         if trimmed.is_empty() || sanitize::is_sensitive_or_secret_text(trimmed) {
             return 0;
@@ -918,7 +995,7 @@ impl ChimeEngine {
         let extracted = voice_bridge::extract_surrounding_entities(&self.lexicon, trimmed, 20);
         let mut count = 0usize;
         for surface in extracted {
-            if self.promote_live_entity(&surface) {
+            if self.promote_live_entity_scoped(&surface, app_bundle_id, false) {
                 count += 1;
             }
         }
@@ -930,22 +1007,59 @@ impl ChimeEngine {
         self.live_context_entities.clear();
     }
 
-    /// Returns currently active (within 10-min TTL) live screen/clipboard & 1-correction entities,
-    /// newest first.
+    /// Returns currently active (within 10-min TTL) live screen/clipboard & 1-correction entities
+    /// across all apps, newest first (used by Keyboard Stage-1/Route A and Pass 2 Phonetic RAG).
     #[must_use]
     pub fn active_live_entities(&self) -> Vec<String> {
         let now = Instant::now();
         self.live_context_entities
             .iter()
             .rev()
-            .filter(|(_, _, _, ts)| now.saturating_duration_since(*ts) < Duration::from_mins(10))
-            .map(|(surf, _, _, _)| surf.clone())
+            .filter(|e| now.saturating_duration_since(e.last_seen) < Duration::from_mins(10))
+            .map(|e| e.surface.clone())
             .collect()
     }
 
+    /// Returns live entities scoped to `app_bundle_id` plus explicit cross-app user corrections
+    /// (`app_bundle_id.is_empty()`), newest first. Used for Pass 1's unconditional pre-speech
+    /// acoustic prompt so passive text captured in another app (e.g. a browser chat) never
+    /// degrades acoustics in the current app (e.g. a terminal or IDE).
+    #[must_use]
+    pub(crate) fn active_live_entities_for_app(&self, app_bundle_id: &str) -> Vec<String> {
+        let now = Instant::now();
+        self.live_context_entities
+            .iter()
+            .rev()
+            .filter(|e| {
+                now.saturating_duration_since(e.last_seen) < Duration::from_mins(10)
+                    && (e.app_bundle_id.is_empty()
+                        || (!app_bundle_id.is_empty() && e.app_bundle_id == app_bundle_id))
+            })
+            .map(|e| e.surface.clone())
+            .collect()
+    }
+
+    /// Promotes an explicit user correction or verified entity globally across apps (`app_bundle_id
+    /// = ""`).
     pub(crate) fn promote_live_entity(&mut self, surface: &str) -> bool {
+        self.promote_live_entity_scoped(surface, "", true)
+    }
+
+    pub(crate) fn promote_live_entity_scoped(
+        &mut self,
+        surface: &str,
+        app_bundle_id: &str,
+        is_explicit_correction: bool,
+    ) -> bool {
         let trimmed = surface.trim();
         if trimmed.is_empty() || sanitize::is_sensitive_or_secret_text(trimmed) {
+            return false;
+        }
+        // Passive screen/AX captures must pass strict information-theoretic entropy gating so
+        // everyday conversational phrases never poison the cross-modal entity bus.
+        if !is_explicit_correction
+            && !voice_bridge::is_high_information_entity(&self.lexicon, trimmed)
+        {
             return false;
         }
         let is_ascii = trimmed.is_ascii();
@@ -976,20 +1090,33 @@ impl ChimeEngine {
         };
 
         let now = Instant::now();
-        self.live_context_entities.retain(|(s, k, ascii, ts)| {
-            let fresh = now.saturating_duration_since(*ts) < Duration::from_mins(10);
-            let same = if *ascii && is_ascii {
-                k == &compact_key
+        let mut upgraded_global = app_bundle_id.is_empty();
+        self.live_context_entities.retain(|e| {
+            let fresh = now.saturating_duration_since(e.last_seen) < Duration::from_mins(10);
+            let same = if e.is_ascii && is_ascii {
+                e.compact_key == compact_key
             } else {
-                s == trimmed
+                e.surface == trimmed
             };
+            if fresh && same && e.app_bundle_id.is_empty() {
+                upgraded_global = true;
+            }
             fresh && !same
         });
         if self.live_context_entities.len() >= 64 {
             self.live_context_entities.pop_front();
         }
-        self.live_context_entities
-            .push_back((trimmed.to_string(), compact_key, is_ascii, now));
+        self.live_context_entities.push_back(LiveContextEntity {
+            surface: trimmed.to_string(),
+            compact_key,
+            is_ascii,
+            app_bundle_id: if upgraded_global {
+                String::new()
+            } else {
+                app_bundle_id.to_string()
+            },
+            last_seen: now,
+        });
         true
     }
 
@@ -1254,12 +1381,26 @@ impl ChimeEngine {
                 &displayed,
                 ra.candidates,
             );
-            // Respect the exact configured anti-jitter freeze window (`freeze_ms`, default 120 ms)
-            // so once the user has paused to read the candidate bar, slot #1 is NEVER swapped out
-            // underneath their eye or finger.
+            // Route A (`BI-12L` constrained neural beam) is the authoritative semantic decoder;
+            // Stage-1 Frame-0 is only an instant 0.3 ms placeholder while Route A completes.
+            // Never freeze Slot #1 to a Stage-1 placeholder inside a normal neural decode budget
+            // (`max(freeze_ms, 350 ms)`), and NEVER freeze onto a `TypoCorrected` Stage-1 guess
+            // when neural decoding found an exact semantic match.
             self.sessions[pos].pending_route_a_gen = None;
-            self.sessions[pos].all_candidates =
-                apply_anti_jitter_freeze_window(&displayed, merged, ra.elapsed_ms, freeze_ms);
+            let route_a_freeze_ms = if displayed
+                .first()
+                .is_some_and(|c| c.kind == MatchKind::TypoCorrected)
+            {
+                u64::MAX
+            } else {
+                freeze_ms.max(350)
+            };
+            self.sessions[pos].all_candidates = apply_anti_jitter_freeze_window(
+                &displayed,
+                merged,
+                ra.elapsed_ms,
+                route_a_freeze_ms,
+            );
             self.apply_emoji_suggestions(pos);
             if ra.session_id == session_id {
                 updated_for_target = true;
@@ -1570,6 +1711,8 @@ impl ChimeEngine {
                 }
                 VirtualKey::Return => {
                     self.sessions[idx].record_emitted_text("\n");
+                    let rolling_app = self.sessions[idx].app_bundle_id.clone();
+                    self.record_app_rolling_context(&rolling_app, "\n");
                     self.sessions[idx].last_auto_committed = None;
                     self.sessions[idx].ghost_suggestion = None;
                 }
@@ -2059,9 +2202,18 @@ impl ChimeEngine {
         if effective_left.trim().is_empty()
             && !app_id.is_empty()
             && let Some((rolling, ts)) = self.app_rolling_context.get(app_id)
-            && Instant::now().saturating_duration_since(*ts) < Duration::from_secs(180)
+            && Instant::now().saturating_duration_since(*ts) < Duration::from_mins(20)
         {
-            effective_left.push_str(rolling);
+            // Feed at most the last 128 chars of this app's unified keyboard+voice rolling history
+            // (preserving `\n` turn boundaries so a previous submitted command never glues directly
+            // onto a brand-new sentence).
+            let char_cnt = rolling.chars().count();
+            if char_cnt > 128 {
+                let tail: String = rolling.chars().skip(char_cnt - 128).collect();
+                effective_left.push_str(&tail);
+            } else {
+                effective_left.push_str(rolling);
+            }
         }
         effective_left.push_str(&self.sessions[idx].partial_prefix);
         effective_left
@@ -2217,15 +2369,17 @@ impl ChimeEngine {
             .map_or(0.0, |c| c.score);
         let mut exact_hits: Vec<String> = Vec::new();
         let mut prefix_hits: Vec<String> = Vec::new();
-        for (surf, key, is_ascii, ts) in self.live_context_entities.iter().rev() {
-            if now.saturating_duration_since(*ts) >= Duration::from_mins(10) {
+        for entry in self.live_context_entities.iter().rev() {
+            if now.saturating_duration_since(entry.last_seen) >= Duration::from_mins(10) {
                 continue;
             }
+            let surf = &entry.surface;
+            let key = &entry.compact_key;
             if key == &raw_clean {
                 if !exact_hits.contains(surf) {
                     exact_hits.push(surf.clone());
                 }
-            } else if *is_ascii
+            } else if entry.is_ascii
                 && raw_clean.len() >= 4
                 && key.len() > raw_clean.len()
                 && key.starts_with(&raw_clean)
@@ -2612,7 +2766,15 @@ impl ChimeEngine {
         let keep_full = if middle_partial.is_empty() || is_single_syl_input {
             merged_full.len()
         } else {
-            lead_full_count.max(1).min(merged_full.len())
+            // Preserve the #2 full-span neural candidate whenever `BI-12L` reports a genuinely
+            // tight exact runner-up (e.g. `我再来写一些字` vs `我再来写一些自`), so users can pick
+            // it directly with `2` instead of committing + backspacing the trailing character.
+            let tight_runner_up = merged_full.len() >= 2
+                && merged_full[0].kind == MatchKind::Exact
+                && merged_full[1].kind == MatchKind::Exact
+                && (merged_full[0].score - merged_full[1].score) <= 2.25;
+            let min_keep = if tight_runner_up { 2 } else { 1 };
+            lead_full_count.max(min_keep).min(merged_full.len())
         };
         let mut overflow = if merged_full.len() > keep_full {
             merged_full.split_off(keep_full)
@@ -3073,27 +3235,38 @@ impl ChimeEngine {
         self.build_snapshot(idx, true, spaced_output)
     }
 
-    fn record_app_rolling_context(&mut self, app_bundle_id: &str, text: &str) {
-        if app_bundle_id.is_empty() || text.is_empty() {
+    pub(crate) fn record_app_rolling_context(&mut self, app_bundle_id: &str, text: &str) {
+        if app_bundle_id.is_empty()
+            || text.is_empty()
+            || sanitize::is_sensitive_or_secret_text(text)
+        {
             return;
         }
-        let now = Instant::now();
-        let entry = self
-            .app_rolling_context
-            .entry(app_bundle_id.to_string())
-            .or_insert_with(|| (String::new(), now));
-        if now.saturating_duration_since(entry.1) >= Duration::from_secs(180) {
-            entry.0.clear();
+        append_block_sliding_window(&mut self.app_rolling_context, app_bundle_id, text);
+        append_block_sliding_window(&mut self.app_discourse_history, app_bundle_id, text);
+    }
+
+    pub(crate) fn record_app_discourse_history(&mut self, app_bundle_id: &str, text: &str) {
+        if app_bundle_id.is_empty()
+            || text.is_empty()
+            || sanitize::is_sensitive_or_secret_text(text)
+        {
+            return;
         }
-        entry.0.push_str(text);
-        let char_cnt = entry.0.chars().count();
-        if char_cnt > 48 {
-            let drop_n = char_cnt - 48;
-            if let Some((byte_idx, _)) = entry.0.char_indices().nth(drop_n) {
-                entry.0.drain(..byte_idx);
-            }
+        append_block_sliding_window(&mut self.app_discourse_history, app_bundle_id, text);
+    }
+
+    /// Returns the active per-app block-sliding cross-modal discourse history (`[HISTORY]`) if
+    /// fresh within the 20-minute session window.
+    #[must_use]
+    pub fn active_discourse_history(&self, app_bundle_id: &str) -> Option<&str> {
+        if app_bundle_id.is_empty() {
+            return None;
         }
-        entry.1 = now;
+        self.app_discourse_history
+            .get(app_bundle_id)
+            .filter(|(hist, ts)| !hist.trim().is_empty() && ts.elapsed() < Duration::from_mins(20))
+            .map(|(hist, _)| hist.as_str())
     }
 
     fn effective_page_size(&self, idx: usize) -> usize {
@@ -3205,11 +3378,13 @@ impl ChimeEngine {
         let now = Instant::now();
         // 1. Live screen/window/clipboard & 1-correction entities (highest priority, both ASCII &
         //    CJK, 10-min TTL, RAM-only).
-        for (surf, key, is_ascii, ts) in self.live_context_entities.iter().rev() {
-            if now.saturating_duration_since(*ts) >= Duration::from_mins(10) {
+        for entry in self.live_context_entities.iter().rev() {
+            if now.saturating_duration_since(entry.last_seen) >= Duration::from_mins(10) {
                 continue;
             }
-            let min_len = if *is_ascii { 2 } else { 4 };
+            let surf = &entry.surface;
+            let key = &entry.compact_key;
+            let min_len = if entry.is_ascii { 2 } else { 4 };
             if key.len() >= min_len
                 && raw_clean.contains(key.as_str())
                 && !out.iter().any(|(_, s, _)| s == surf)
@@ -4630,14 +4805,19 @@ mod tests {
         );
 
         // Flight-recorder #752/#753/#754/#756: raw ASR OOV hallucinations (`cineapps`, `cannap`)
-        // must NOT self-pollute `user_habits`, whereas typing `Synapse ` in inline English mode
-        // immediately learns `Synapse` AND detects the post-voice English phonetic repair!
+        // must NOT self-pollute Pass 1 pre-speech bias or `memory:` (`user_habits`), whereas typing
+        // `Synapse ` in inline English mode immediately learns `Synapse` AND detects the post-voice
+        // English phonetic repair!
         engine.record_voice_commit(sid, "cineapps还有什么需要去做的事情呢？", 1_710_000_010);
+        let bias_after_asr = engine.voice_bias_prompt(sid, 1_710_000_012);
+        let non_history_lines: String = bias_after_asr
+            .lines()
+            .filter(|l| !l.starts_with("history:"))
+            .collect::<Vec<_>>()
+            .join("\n");
         assert!(
-            !engine
-                .voice_bias_prompt(sid, 1_710_000_012)
-                .contains("cineapps"),
-            "unverified ASR OOV hallucination must not pollute personal memory"
+            !non_history_lines.contains("cineapps"),
+            "unverified ASR OOV hallucination must not pollute Pass 1 or personal memory: {non_history_lines}"
         );
         assert!(is_phonetic_repair_of_voice(
             "cineapps还有什么需要去做的事情呢？",
@@ -4658,14 +4838,19 @@ mod tests {
         assert!(is_phonetic_repair_of_voice("网上没有一个ISDN的数据库吗？", "ISBN"));
         assert!(is_phonetic_repair_of_voice("我现在自己的C NAPS怎么样？", "Synapse"));
         assert!(is_phonetic_repair_of_voice("然后在TestFly里面设置。", "TestFlight"));
-        // Unverified ALLCAPS/CamelCase ASR commits must NEVER self-poison `user_habits`:
+        // Unverified ALLCAPS/CamelCase ASR commits must NEVER self-poison Pass 1 or `user_habits`:
         engine.record_voice_commit(sid, "写到IFC里面然后在TestFly验证ISDN。", 1_710_000_015);
         let after_raw_voice = engine.voice_bias_prompt(sid, 1_710_000_016);
+        let after_raw_non_history: String = after_raw_voice
+            .lines()
+            .filter(|l| !l.starts_with("history:"))
+            .collect::<Vec<_>>()
+            .join("\n");
         assert!(
-            !after_raw_voice.contains("IFC")
-                && !after_raw_voice.contains("TestFly")
-                && !after_raw_voice.contains("ISDN"),
-            "unverified ASR acronyms/CamelCase must not self-poison user_habits: {after_raw_voice}"
+            !after_raw_non_history.contains("IFC")
+                && !after_raw_non_history.contains("TestFly")
+                && !after_raw_non_history.contains("ISDN"),
+            "unverified ASR acronyms/CamelCase must not self-poison user_habits: {after_raw_non_history}"
         );
         // L2 Scene Memory isolation: Chrome `文体` preference must not overtake Ghostty's 20x `问题`.
         for _ in 0..20 {
@@ -4893,5 +5078,69 @@ mod tests {
         );
         let phrase_texts: Vec<&str> = phrase_cands.iter().map(|c| c.text.as_str()).collect();
         assert_eq!(phrase_texts, vec!["走得很快", "走的很快", "走得很块"]);
+    }
+
+    #[test]
+    fn test_block_sliding_discourse_history_preserves_kv_prefix_and_app_isolation() {
+        // 1. Append-only prefix stability up to 1,200 chars, then clean `\n`-aligned compaction
+        // down to ~600 chars so the GPU KV prefix cache keeps ~93% hit rate across turns.
+        let mut store: HashMap<String, (String, Instant)> = HashMap::new();
+        for i in 0..10 {
+            let line = format!("第{i}句测试内容用于验证前缀稳定。\n");
+            let prev = store
+                .get("com.apple.Terminal")
+                .map_or_default(|(s, _)| s.clone());
+            append_block_sliding_window(&mut store, "com.apple.Terminal", &line);
+            let cur = &store["com.apple.Terminal"].0;
+            assert!(
+                cur.starts_with(&prev),
+                "buffer under 1200 chars must stay strictly append-only for KV cache hits"
+            );
+        }
+        let turn_str = "这是一段用于测试块滑动压缩的较长对话内容，确保超出阈值后按换行边界对齐。\n";
+        let mut compacted = false;
+        for _ in 0..50 {
+            let prev_len = store["com.apple.Terminal"].0.chars().count();
+            append_block_sliding_window(&mut store, "com.apple.Terminal", turn_str);
+            let cur_len = store["com.apple.Terminal"].0.chars().count();
+            if cur_len < prev_len {
+                compacted = true;
+                break;
+            }
+        }
+        assert!(compacted, "exceeding 1200 chars must trigger block compaction");
+        let cur = &store["com.apple.Terminal"].0;
+        assert!(
+            cur.chars().count() <= 700,
+            "exceeding max_chars must compact oldest half down near 600 chars, got {} chars",
+            cur.chars().count()
+        );
+        assert!(
+            cur.starts_with("第") || cur.starts_with("这是一段"),
+            "compaction must align on a clean turn newline boundary, got: {cur}"
+        );
+
+        // 2. Per-app isolation & unified cross-modal (keyboard + voice) `history:` emission.
+        let mut engine = ChimeEngine::new(ChimeConfig::default());
+        let sid_a = engine.create_session("com.apple.Terminal");
+        let sid_b = engine.create_session("com.apple.Notes");
+        engine.record_voice_commit(sid_a, "先把代码跑一下。", 1_710_000_000);
+        engine.record_app_discourse_history("com.apple.Terminal", "cargo test --lib\n");
+
+        let prompt_a = engine.voice_bias_prompt(sid_a, 1_710_000_005);
+        let hist_a = prompt_a
+            .lines()
+            .find(|l| l.starts_with("history:"))
+            .unwrap_or("");
+        assert!(
+            hist_a.contains("先把代码跑一下。") && hist_a.contains("cargo test --lib"),
+            "Terminal history must unify voice and keyboard turns: {hist_a}"
+        );
+
+        let prompt_b = engine.voice_bias_prompt(sid_b, 1_710_000_005);
+        assert!(
+            !prompt_b.contains("先把代码跑一下") && !prompt_b.contains("cargo test"),
+            "Notes session must NOT leak Terminal discourse history: {prompt_b}"
+        );
     }
 }

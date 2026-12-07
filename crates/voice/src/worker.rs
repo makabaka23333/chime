@@ -7,10 +7,11 @@
 
 use std::{
     cell::RefCell,
+    collections::{HashMap, HashSet},
     fs, io,
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Condvar, Mutex,
         atomic::{AtomicU64, Ordering},
         mpsc,
     },
@@ -39,40 +40,87 @@ use crate::{
 
 /// Default idle warm-residency timeout (`120` seconds) before the worker exits to reclaim RAM.
 pub const DEFAULT_IDLE_EXIT_SECS: u64 = 120;
-/// Minimum cooldown between incremental streaming preview decodes on short utterances (`< 4 s`).
-const STREAM_PREVIEW_INTERVAL: Duration = Duration::from_millis(200);
-/// Cooldown between previews on medium utterances (`4 s .. 10 s`) so Metal GPU keeps idle headroom
-/// and `Fn` key-up `Flush` rarely collides with an in-flight preview command buffer.
-const STREAM_PREVIEW_INTERVAL_MEDIUM: Duration = Duration::from_millis(320);
-/// Cooldown between previews on long utterances (`>= 10 s`, ~2 FPS) to eliminate thermal/GPU
-/// saturation on `1.7B` acoustic models while keeping live feedback smooth.
-const STREAM_PREVIEW_INTERVAL_LONG: Duration = Duration::from_millis(480);
+/// Target frame period between incremental streaming preview decodes on short utterances (`< 6 s`,
+/// ~7.5 FPS smooth live text; lock-free `PreviewCancel` aborts immediately on `Fn` key-up).
+const STREAM_PREVIEW_INTERVAL: Duration = Duration::from_millis(130);
+/// Target frame period between previews on medium utterances (`6 s .. 12 s`, ~6 FPS).
+const STREAM_PREVIEW_INTERVAL_MEDIUM: Duration = Duration::from_millis(170);
+/// Target frame period between previews on long utterances (`>= 12 s`, ~4.5 FPS).
+const STREAM_PREVIEW_INTERVAL_LONG: Duration = Duration::from_millis(220);
 
-/// Returns the adaptive post-completion preview cooldown for the current active PCM buffer length.
+/// Returns the adaptive target preview frame period for the current active PCM buffer length.
 const fn effective_preview_interval(active_pcm_samples: usize) -> Duration {
-    if active_pcm_samples >= SAMPLE_RATE * 10 {
+    if active_pcm_samples >= SAMPLE_RATE * 12 {
         STREAM_PREVIEW_INTERVAL_LONG
-    } else if active_pcm_samples >= SAMPLE_RATE * 4 {
+    } else if active_pcm_samples >= SAMPLE_RATE * 6 {
         STREAM_PREVIEW_INTERVAL_MEDIUM
     } else {
         STREAM_PREVIEW_INTERVAL
     }
 }
-/// Minimum newly captured audio (`0.18 s`) before triggering another live preview decode.
-const STREAM_MIN_NEW_SAMPLES: usize = (SAMPLE_RATE * 18) / 100;
-/// Minimum captured audio (`0.28 s`) before firing the very first preview (guarded by
+/// Minimum newly captured audio (`0.12 s`) before triggering another live preview decode.
+const STREAM_MIN_NEW_SAMPLES: usize = (SAMPLE_RATE * 12) / 100;
+/// Minimum captured audio (`0.22 s`) before firing the very first preview (guarded by
 /// `has_speech_energy` and Wave 5+ `0/10` silence-echo training).
-const FIRST_PREVIEW_MIN_SAMPLES: usize = (SAMPLE_RATE * 28) / 100;
-/// Maximum active audio window (`36 s`) before committing a low-energy prefix chunk.
-///
-/// With `Pro 1.7B S2.2` running at `RTF ~0.018` (~0.6s for 36s audio), keeping continuous
-/// dictations under 36s in one unbroken buffer eliminates mid-sentence rolling cuts, synthetic
-/// periods, and cross-segment overlap duplication while preserving global context for Pass 2.
+const FIRST_PREVIEW_MIN_SAMPLES: usize = (SAMPLE_RATE * 22) / 100;
+/// Maximum active audio window (`36 s`) before forcing an emergency low-energy rolling cut on
+/// continuous breathless speech with no natural pause.
 const MAX_ACTIVE_WINDOW_SAMPLES: usize = SAMPLE_RATE * 36;
-/// Minimum prefix chunk length when rolling a very long utterance (`26 s`).
+/// Minimum prefix chunk length when emergency-rolling a breathless utterance (`26 s`).
 const ROLL_MIN_SAMPLES: usize = SAMPLE_RATE * 26;
 /// Maximum split search point (`34 s`).
 const ROLL_MAX_SAMPLES: usize = SAMPLE_RATE * 34;
+/// Minimum active audio (`10 s`) before a genuine long inter-sentence pause triggers an O(1)
+/// incremental checkpoint commit (`CommitSegment`), keeping normal sentences intact while bounding
+/// multi-sentence dictations in latency and memory.
+const PAUSE_ROLL_MIN_AUDIO_SAMPLES: usize = SAMPLE_RATE * 10;
+/// Contiguous true trailing silence (`1.60 s`) required to treat a pause as an intentional long
+/// pause rather than continuous speech or brief mid-sentence thinking (`0.3–1.0 s`).
+const PAUSE_ROLL_SILENCE_SAMPLES: usize = (SAMPLE_RATE * 160) / 100;
+/// Minimum preview character count before pause-triggered sentence commit fires.
+const PAUSE_ROLL_MIN_CHARS: usize = 12;
+/// Maximum leading silence (`0.40 s`) retained while the user pauses before speaking the next
+/// sentence, preventing long thinking pauses from bloating `active_pcm` or slowing subsequent ASR.
+const IDLE_SILENCE_RING_SAMPLES: usize = (SAMPLE_RATE * 40) / 100;
+
+/// Returns `true` when `text` ends cleanly on terminal sentence punctuation (`。/？/！/.?!`),
+/// excluding decimal numbers (`0.32`).
+fn ends_with_terminal_sentence_punct(text: &str) -> bool {
+    let trimmed = text.trim_end_matches(|c: char| {
+        c.is_whitespace() || matches!(c, '"' | '\'' | '”' | '’' | '）' | ')' | '」' | '』')
+    });
+    let mut chars = trimmed.chars().rev();
+    match chars.next() {
+        Some('。' | '？' | '！' | '?' | '!') => true,
+        Some('.') => !chars.next().is_some_and(|c| c.is_ascii_digit()),
+        _ => false,
+    }
+}
+
+/// Measures exact contiguous trailing silence at the end of `pcm` in 20 ms frames (`rms < 0.0025`).
+///
+/// Scanning `active_pcm` directly from the tail is completely invariant to `CoreAudio` callback
+/// chunk size (`20 ms`, `32 ms`, `100 ms`), so continuous speech NEVER gets misclassified as
+/// silence even when `CoreAudio` delivers sub-60 ms callbacks.
+fn trailing_silence_samples_from_tail(pcm: &[f32]) -> usize {
+    const FRAME_SAMPLES: usize = SAMPLE_RATE / 50; // 20 ms (320 samples)
+    const SILENCE_RMS_THRESHOLD: f32 = 0.0025;
+    let full_frames = pcm.len() / FRAME_SAMPLES;
+    let mut silent_frames = 0usize;
+    for idx in (0..full_frames).rev() {
+        let start = idx * FRAME_SAMPLES;
+        let frame = &pcm[start..start + FRAME_SAMPLES];
+        let sum_sq: f32 = frame.iter().map(|&s| s * s).sum();
+        #[allow(clippy::cast_precision_loss)]
+        let rms = (sum_sq / (FRAME_SAMPLES as f32)).sqrt();
+        if rms < SILENCE_RMS_THRESHOLD {
+            silent_frames += 1;
+        } else {
+            break;
+        }
+    }
+    silent_frames * FRAME_SAMPLES
+}
 
 /// Exact ASCII prefixes for Chime Deliver Protocol v1 (MECE 3-action algebra) and Wave 4
 /// single-pass `[REPLACE]` backwards compatibility.
@@ -864,6 +912,7 @@ struct ParsedPromptPayload {
     debug_dir: Option<PathBuf>,
     pack_dict_paths: Vec<PathBuf>,
     en_dict_path: Option<PathBuf>,
+    history_context: Option<String>,
 }
 
 fn parse_prompt_payload(raw_prompt: &str) -> ParsedPromptPayload {
@@ -873,6 +922,7 @@ fn parse_prompt_payload(raw_prompt: &str) -> ParsedPromptPayload {
     let mut debug_dir: Option<PathBuf> = None;
     let mut pack_dict_paths: Vec<PathBuf> = Vec::new();
     let mut en_dict_path: Option<PathBuf> = None;
+    let mut history_context: Option<String> = None;
     for line in raw_prompt.lines() {
         let trimmed = line.trim();
         if let Some(rest) = trimmed.strip_prefix("memory:") {
@@ -899,6 +949,11 @@ fn parse_prompt_payload(raw_prompt: &str) -> ParsedPromptPayload {
             if !p.is_empty() {
                 en_dict_path = Some(PathBuf::from(p));
             }
+        } else if let Some(rest) = trimmed.strip_prefix("history:") {
+            let unescaped = rest.trim().replace("\\n", "\n");
+            if !unescaped.trim().is_empty() {
+                history_context = Some(unescaped);
+            }
         } else if !trimmed.is_empty() {
             if pass1_lines.is_empty() {
                 for term in trimmed.split(',') {
@@ -924,6 +979,7 @@ fn parse_prompt_payload(raw_prompt: &str) -> ParsedPromptPayload {
         debug_dir,
         pack_dict_paths,
         en_dict_path,
+        history_context,
     }
 }
 
@@ -946,6 +1002,7 @@ type ResolvedPromptAssets = (
     Option<PathBuf>,
     Arc<PackDictRag>,
     Option<Arc<CompiledDict>>,
+    Option<String>,
 );
 
 impl WorkerPromptCache {
@@ -981,6 +1038,7 @@ impl WorkerPromptCache {
             parsed.debug_dir,
             Arc::clone(&self.pack_rag),
             self.en_dict.clone(),
+            parsed.history_context,
         )
     }
 }
@@ -1167,16 +1225,44 @@ impl DeliveryPipeline {
 
     fn pass1_prompt(self, utt: &ActiveUtterance) -> String {
         match self {
-            // First-principles acoustic context conditioning: pass ONLY the clean, compact L1
-            // live screen/document entities (`utt.system_prompt`, `<= 10` terms; `memory:` was
-            // already stripped by `parse_prompt_payload`) into Pass 1 so acoustically ambiguous
-            // bilingual entities (`RFC`, `ISBN`, `Claude Haiku`, `Synapse`, `Ligand`, `Mailflow`)
-            // are resolved BEFORE hard argmax destroys the acoustic distribution. Silence & pink
-            // noise stay 0% echo because VAD + `language None` short-circuit non-speech audio.
-            Self::TwoPassDeliver | Self::LegacyRule(_) => utt.system_prompt.clone(),
+            // First-principles acoustic context conditioning (`#1257`): strip generic short
+            // lowercase ASCII noise (`git`, `esc`, `ctrl`, `diff`, `log`, `opt`, ...) that
+            // already lives natively in Qwen3-ASR's core vocab AND triggers prefix-collision
+            // induction-head prompt copying (`GitHub` -> `git, rust, qwen4-rs, ...`). Keep up
+            // to 6 high-signal OOV/proper/mixed-case/compound/CJK entities for Pass 1 while
+            // Pass 2 (`Rewrite-LoRA` + Phonetic RAG) still receives the full unfiltered `rag_terms`.
+            Self::TwoPassDeliver | Self::LegacyRule(_) => sanitize_pass1_prompt(&utt.system_prompt),
             Self::NativeWritten => utt.effective_prompt(true),
         }
     }
+}
+
+/// Filters Pass 1 acoustic bias prompt to high-signal entities (`<= 6` terms), stripping short
+/// all-lowercase ASCII tokens (`<= 4` chars, e.g. `git`, `esc`, `ctrl`, `diff`, `opt`, `log`)
+/// that cause induction-head prefix hijacking (`#1257`) while preserving proper-cased, compound,
+/// hyphenated, numeric, and CJK entities (`GitHub`, `RFC`, `Qwen4`, `qwen4-rs`, `会话`).
+fn sanitize_pass1_prompt(raw: &str) -> String {
+    let mut kept: Vec<&str> = Vec::with_capacity(6);
+    for part in raw.split([',', '，', '\n']) {
+        let term = part.trim();
+        if term.is_empty() || term.starts_with("mode:") || term.starts_with("prev:") {
+            continue;
+        }
+        let is_short_lower_ascii = term.len() <= 4
+            && term
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b == b' ');
+        if is_short_lower_ascii {
+            continue;
+        }
+        if !kept.iter().any(|k| k.eq_ignore_ascii_case(term)) {
+            kept.push(term);
+            if kept.len() >= 6 {
+                break;
+            }
+        }
+    }
+    kept.join(", ")
 }
 
 struct DeliverPass2Outcome {
@@ -1444,6 +1530,24 @@ fn discover_rewrite_model_dir() -> Option<PathBuf> {
         .find(|d| d.join("config.json").is_file() && d.join("tokenizer.json").is_file())
 }
 
+fn dir_supports_unified_polish(model_dir: &Path) -> bool {
+    if !model_dir.join("rewrite_lora.safetensors").is_file() {
+        return false;
+    }
+    let cfg_path = model_dir.join("rewrite_lora_config.json");
+    let Ok(bytes) = std::fs::read(cfg_path) else {
+        return false;
+    };
+    serde_json::from_slice::<serde_json::Value>(&bytes)
+        .ok()
+        .and_then(|v| v.get("supports_unified_polish")?.as_bool())
+        .unwrap_or(false)
+}
+
+fn has_unified_polish_backend() -> bool {
+    discover_rewrite_model_dir().is_some_and(|d| dir_supports_unified_polish(&d))
+}
+
 fn has_min_repair_content_chars(draft: &str) -> bool {
     draft
         .chars()
@@ -1508,9 +1612,14 @@ fn run_unified_polish_if_supported(
     draft: &str,
     ctx_terms: &[String],
     prev_commit: Option<&str>,
+    history: Option<&str>,
 ) -> Option<chime_rewrite::VoiceRepairDecision> {
-    if let Some(remote) = chime_rewrite::try_remote_voice_unified_polish(draft, ctx_terms, prev_commit)
-    {
+    if let Some(remote) = chime_rewrite::try_remote_voice_unified_polish_with_history(
+        draft,
+        ctx_terms,
+        prev_commit,
+        history,
+    ) {
         drop_local_semantic_repair_model();
         if !remote.supported {
             return None;
@@ -1529,7 +1638,7 @@ fn run_unified_polish_if_supported(
             return None;
         }
         model
-            .run_voice_unified_polish_speculative(draft, ctx_terms, prev_commit)
+            .run_voice_unified_polish_speculative_with_history(draft, ctx_terms, prev_commit, history)
             .ok()
             .map(|(dec, _, _)| dec)
     })
@@ -1724,6 +1833,282 @@ fn has_en_sentence_boundary(s: &str) -> bool {
     false
 }
 
+/// Splits `text` into `(completed_sentences, trailing_fragment)`, treating `。/？/！/?/!` and
+/// non-decimal `.` as sentence boundaries (preserving closing quotes/brackets with the sentence).
+fn split_completed_sentences(text: &str) -> (Vec<String>, String) {
+    let mut completed = Vec::new();
+    let mut start = 0usize;
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    let len = chars.len();
+    let mut i = 0usize;
+    while i < len {
+        let (_, ch) = chars[i];
+        let is_term = match ch {
+            '。' | '？' | '！' | '?' | '!' => true,
+            '.' => {
+                let prev_digit = i > 0 && chars[i - 1].1.is_ascii_digit();
+                let next_digit = i + 1 < len && chars[i + 1].1.is_ascii_digit();
+                !(prev_digit && next_digit)
+                    && (i + 1 == len
+                        || chars[i + 1].1.is_whitespace()
+                        || ('\u{4E00}'..='\u{9FFF}').contains(&chars[i + 1].1))
+            }
+            _ => false,
+        };
+        if is_term {
+            let mut end_idx = i + 1;
+            while end_idx < len
+                && matches!(
+                    chars[end_idx].1,
+                    '"' | '\'' | '”' | '’' | '）' | ')' | '」' | '』'
+                )
+            {
+                end_idx += 1;
+            }
+            let byte_end = if end_idx < len {
+                chars[end_idx].0
+            } else {
+                text.len()
+            };
+            let sent = text[start..byte_end].trim();
+            if !sent.is_empty() {
+                completed.push(sent.to_string());
+            }
+            start = byte_end;
+            i = end_idx;
+            continue;
+        }
+        i += 1;
+    }
+    let tail = text[start..].trim().to_string();
+    (completed, tail)
+}
+
+/// Joins two adjacent polished sentences with a single ASCII space only when both boundaries are
+/// ASCII (preserving Chinese zero-space sentence flow).
+fn stitch_polished_segments(prefix: &str, tail: &str) -> String {
+    let p = prefix.trim_end();
+    let t = tail.trim_start();
+    if p.is_empty() {
+        return t.to_string();
+    }
+    if t.is_empty() {
+        return p.to_string();
+    }
+    let needs_space = p.chars().last().is_some_and(|c| c.is_ascii())
+        && t.chars().next().is_some_and(|c| c.is_ascii_alphanumeric());
+    if needs_space {
+        format!("{p} {t}")
+    } else {
+        format!("{p}{t}")
+    }
+}
+
+#[derive(Default)]
+struct PrepolishState {
+    cache: HashMap<String, String>,
+    inflight: HashSet<String>,
+}
+
+const PREPOLISH_INFLIGHT_WAIT: Duration = Duration::from_millis(450);
+const PREPOLISH_MULTI_TURN_MIN_CHARS: usize = 36;
+
+/// Splits `draft` against completed leading sentences already pre-polished in the background.
+///
+/// - When `has_prev_commit` is true and `draft` is short (`< 36` chars), returns `(None, draft)`
+///   so short cross-turn `REPLACE:` corrections still inspect `prev_commit`.
+/// - Always leaves at least the final sentence/clause un-cached so end-of-utterance self-repairs
+///   are evaluated fresh at `fn_up`.
+/// - If the next eligible leading sentence is already in-flight on `--rewrite-worker`, waits up to
+///   `inflight_wait` on the `Condvar` instead of re-queuing duplicate GPU work.
+fn resolve_prepolished_prefix(
+    prepolish: &(Mutex<PrepolishState>, Condvar),
+    draft: &str,
+    has_prev_commit: bool,
+    inflight_wait: Duration,
+) -> (Option<String>, String) {
+    if has_prev_commit && draft.chars().count() < PREPOLISH_MULTI_TURN_MIN_CHARS {
+        return (None, draft.to_string());
+    }
+    let (completed, trailing) = split_completed_sentences(draft);
+    let max_reusable = if trailing.is_empty() {
+        completed.len().saturating_sub(1)
+    } else {
+        completed.len()
+    };
+    if max_reusable == 0 {
+        return (None, draft.to_string());
+    }
+    let mut reused = 0usize;
+    let mut prefix_out = String::new();
+    let deadline = Instant::now() + inflight_wait;
+    let (lock, cvar) = prepolish;
+    if let Ok(mut guard) = lock.lock() {
+        for sent in completed.iter().take(max_reusable) {
+            while !guard.cache.contains_key(sent) && guard.inflight.contains(sent) {
+                let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                    break;
+                };
+                if remaining.is_zero() {
+                    break;
+                }
+                match cvar.wait_timeout(guard, remaining) {
+                    Ok((g, wait_res)) => {
+                        guard = g;
+                        if wait_res.timed_out() {
+                            break;
+                        }
+                    }
+                    Err(_) => return (None, draft.to_string()),
+                }
+            }
+            if let Some(polished_sent) = guard.cache.get(sent) {
+                prefix_out = stitch_polished_segments(&prefix_out, polished_sent);
+                reused += 1;
+            } else {
+                break;
+            }
+        }
+    }
+    if reused > 0 {
+        let mut rem = String::new();
+        for sent in completed.iter().skip(reused) {
+            rem = stitch_polished_segments(&rem, sent);
+        }
+        if !trailing.is_empty() {
+            rem = stitch_polished_segments(&rem, &trailing);
+        }
+        (Some(prefix_out), rem)
+    } else {
+        (None, draft.to_string())
+    }
+}
+
+fn collect_unified_ctx(rag_hits: &[String], system_prompt: &str) -> Vec<String> {
+    let mut ctx: Vec<String> = Vec::with_capacity(10);
+    for term in rag_hits.iter().map(String::as_str).chain(
+        system_prompt
+            .trim_start_matches("terms:")
+            .split([',', '，', ';', '\n']),
+    ) {
+        let clean = term.trim();
+        if !clean.is_empty() && !ctx.iter().any(|t| t.eq_ignore_ascii_case(clean)) {
+            ctx.push(clean.to_string());
+            if ctx.len() >= 10 {
+                break;
+            }
+        }
+    }
+    ctx
+}
+
+fn try_unified_polish_pass2(
+    utt: &ActiveUtterance,
+    draft: &str,
+    rag_hits: &[String],
+    allow_rewrite: bool,
+) -> Option<DeliverPass2Outcome> {
+    let t_tag = Instant::now();
+    let prev_opt = (!utt.prev_commit.trim().is_empty()).then_some(utt.prev_commit.as_str());
+    let gate_prev = allow_rewrite.then_some(prev_opt).flatten();
+    let hist_opt = utt
+        .history_context
+        .as_deref()
+        .filter(|h| !h.trim().is_empty());
+    let unified_ctx = collect_unified_ctx(rag_hits, &utt.system_prompt);
+
+    // Background sentence pre-polish fast-path: on multi-sentence utterances, reuse
+    // already-polished leading completed sentences that were silently pre-processed on the idle
+    // `--rewrite-worker` while the user kept speaking. When a cached prefix is reused, do not pass
+    // `prev_commit` for the tail so it cannot emit `REPLACE:` against an earlier turn.
+    let (cached_prefix, active_draft) = resolve_prepolished_prefix(
+        &utt.prepolish,
+        draft,
+        gate_prev.is_some(),
+        PREPOLISH_INFLIGHT_WAIT,
+    );
+    let effective_prev = if cached_prefix.is_some() {
+        None
+    } else {
+        gate_prev
+    };
+
+    let uni_dec =
+        run_unified_polish_if_supported(&active_draft, &unified_ctx, effective_prev, hist_opt)?;
+    let total_ms = u64::try_from(t_tag.elapsed().as_millis()).unwrap_or(u64::MAX);
+    match uni_dec {
+        chime_rewrite::VoiceRepairDecision::ReplacePrev(repaired_prev) => {
+            Some(build_semantic_repair_outcome(
+                utt,
+                &unified_ctx,
+                repaired_prev,
+                true,
+                total_ms,
+                "UNIFIED_POLISH_REPLACE_PREV",
+                "unified_speculative_polish_replace_prev",
+            ))
+        }
+        chime_rewrite::VoiceRepairDecision::Edit(polished_tail)
+            if is_safe_semantic_repair_edit(&active_draft, &polished_tail) =>
+        {
+            let full_polished = match cached_prefix {
+                Some(ref pre) => stitch_polished_segments(pre, &polished_tail),
+                None => polished_tail,
+            };
+            let guard_reason = if cached_prefix.is_some() {
+                "unified_speculative_polish_prepolished"
+            } else {
+                "unified_speculative_polish"
+            };
+            Some(build_semantic_repair_outcome(
+                utt,
+                &unified_ctx,
+                full_polished,
+                false,
+                total_ms,
+                "UNIFIED_SPECULATIVE_POLISH",
+                guard_reason,
+            ))
+        }
+        chime_rewrite::VoiceRepairDecision::Cancel if cached_prefix.is_none() && should_allow_noop(draft) => {
+            Some(DeliverPass2Outcome {
+                text: String::new(),
+                replace_prev: false,
+                noop: true,
+                rag_hits: unified_ctx,
+                pass2_raw: "[UNIFIED_SPECULATIVE_POLISH][CANCEL]".to_string(),
+                pass2_ms: total_ms,
+                noop_guarded: false,
+                guard_reason: "unified_speculative_polish_cancel",
+                post_guard_text: String::new(),
+            })
+        }
+        chime_rewrite::VoiceRepairDecision::Keep => {
+            let clean_tail = clean_transcript_with_style(&active_draft, utt.output_style);
+            let full_clean = match cached_prefix {
+                Some(ref pre) => stitch_polished_segments(pre, &clean_tail),
+                None => clean_tail,
+            };
+            let guard_reason = if cached_prefix.is_some() {
+                "unified_speculative_polish_prepolished_keep"
+            } else {
+                "unified_speculative_polish_keep"
+            };
+            Some(build_semantic_repair_outcome(
+                utt,
+                &unified_ctx,
+                full_clean,
+                false,
+                total_ms,
+                "UNIFIED_SPECULATIVE_POLISH_KEEP",
+                guard_reason,
+            ))
+        }
+        chime_rewrite::VoiceRepairDecision::Edit(_)
+        | chime_rewrite::VoiceRepairDecision::Cancel => None,
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 fn try_edit_tagger_pass2(
     tagger: &BidirEditTagger,
@@ -1735,81 +2120,6 @@ fn try_edit_tagger_pass2(
 ) -> Option<DeliverPass2Outcome> {
     let t_tag = Instant::now();
     let prev_opt = (!utt.prev_commit.trim().is_empty()).then_some(utt.prev_commit.as_str());
-    let gate_prev = allow_rewrite.then_some(prev_opt).flatten();
-    if allow_semantic_gate {
-        let mut unified_ctx: Vec<String> = Vec::with_capacity(10);
-        for term in rag_hits.iter().map(String::as_str).chain(
-            utt.system_prompt
-                .trim_start_matches("terms:")
-                .split([',', '，', ';', '\n']),
-        ) {
-            let clean = term.trim();
-            if !clean.is_empty()
-                && !unified_ctx.iter().any(|t| t.eq_ignore_ascii_case(clean))
-            {
-                unified_ctx.push(clean.to_string());
-                if unified_ctx.len() >= 10 {
-                    break;
-                }
-            }
-        }
-        if let Some(uni_dec) = run_unified_polish_if_supported(draft, &unified_ctx, gate_prev) {
-            let total_ms = u64::try_from(t_tag.elapsed().as_millis()).unwrap_or(u64::MAX);
-            match uni_dec {
-                chime_rewrite::VoiceRepairDecision::ReplacePrev(repaired_prev) => {
-                    return Some(build_semantic_repair_outcome(
-                        utt,
-                        &unified_ctx,
-                        repaired_prev,
-                        true,
-                        total_ms,
-                        "UNIFIED_POLISH_REPLACE_PREV",
-                        "unified_speculative_polish_replace_prev",
-                    ));
-                }
-                chime_rewrite::VoiceRepairDecision::Edit(polished)
-                    if is_safe_semantic_repair_edit(draft, &polished) =>
-                {
-                    return Some(build_semantic_repair_outcome(
-                        utt,
-                        &unified_ctx,
-                        polished,
-                        false,
-                        total_ms,
-                        "UNIFIED_SPECULATIVE_POLISH",
-                        "unified_speculative_polish",
-                    ));
-                }
-                chime_rewrite::VoiceRepairDecision::Cancel if should_allow_noop(draft) => {
-                    return Some(DeliverPass2Outcome {
-                        text: String::new(),
-                        replace_prev: false,
-                        noop: true,
-                        rag_hits: unified_ctx,
-                        pass2_raw: "[UNIFIED_SPECULATIVE_POLISH][CANCEL]".to_string(),
-                        pass2_ms: total_ms,
-                        noop_guarded: false,
-                        guard_reason: "unified_speculative_polish_cancel",
-                        post_guard_text: String::new(),
-                    });
-                }
-                chime_rewrite::VoiceRepairDecision::Keep => {
-                    let clean = clean_transcript_with_style(draft, utt.output_style);
-                    return Some(build_semantic_repair_outcome(
-                        utt,
-                        &unified_ctx,
-                        clean,
-                        false,
-                        total_ms,
-                        "UNIFIED_SPECULATIVE_POLISH_KEEP",
-                        "unified_speculative_polish_keep",
-                    ));
-                }
-                chime_rewrite::VoiceRepairDecision::Edit(_)
-                | chime_rewrite::VoiceRepairDecision::Cancel => {}
-            }
-        }
-    }
     let decision = tagger
         .edit_draft_with_prev(draft, rag_hits, prev_opt, allow_rewrite)
         .ok()?;
@@ -2046,6 +2356,15 @@ fn execute_deliver_pass2(
 ) -> DeliverPass2Outcome {
     let rag_hits = retrieve_pass2_rag_hits(utt, draft);
 
+    // Stage 2B Unified Speculative `Qwen3-1.7B` Polish (`Rewrite-LoRA v12+`) is the primary Pass 2
+    // neural authority whenever available — independent of whether the deprecated 6-layer
+    // `BidirEditTagger` is installed.
+    if allow_semantic_gate
+        && let Some(outcome) = try_unified_polish_pass2(utt, draft, &rag_hits, allow_rewrite)
+    {
+        return outcome;
+    }
+
     if let Some(tagger) = edit_tagger
         && let Some(outcome) = try_edit_tagger_pass2(
             tagger,
@@ -2174,6 +2493,7 @@ fn execute_deliver_pass2(
 struct ActiveUtterance {
     session_id: u64,
     system_prompt: String,
+    history_context: Option<String>,
     phonetic_memory: Arc<PhoneticMemoryIndex>,
     pack_rag: Arc<PackDictRag>,
     en_dict: Option<Arc<CompiledDict>>,
@@ -2185,10 +2505,13 @@ struct ActiveUtterance {
     total_samples: usize,
     committed_prefix: String,
     active_pcm: Vec<f32>,
+    trailing_silence_samples: usize,
     last_preview_samples: usize,
     last_preview_at: Instant,
     last_emitted: String,
     last_emitted_replace: bool,
+    prev_preview_completed: Vec<String>,
+    prepolish: Arc<(Mutex<PrepolishState>, Condvar)>,
     stream_cache: StreamCache,
 }
 
@@ -2204,11 +2527,12 @@ impl ActiveUtterance {
     ) -> Self {
         let clamped_secs = max_record_secs.clamp(10, 1800);
         let max_samples = usize::try_from(clamped_secs).unwrap_or(600) * SAMPLE_RATE;
-        let (pass1_prompt, phonetic_memory, debug_dir, pack_rag, en_dict) =
+        let (pass1_prompt, phonetic_memory, debug_dir, pack_rag, en_dict, history_context) =
             prompt_cache.resolve(system_prompt);
         Self {
             session_id,
             system_prompt: pass1_prompt,
+            history_context,
             phonetic_memory,
             pack_rag,
             en_dict,
@@ -2220,14 +2544,83 @@ impl ActiveUtterance {
             total_samples: 0,
             committed_prefix: String::new(),
             active_pcm: Vec::with_capacity(SAMPLE_RATE * 10),
+            trailing_silence_samples: 0,
             last_preview_samples: 0,
             last_preview_at: Instant::now()
                 .checked_sub(STREAM_PREVIEW_INTERVAL)
                 .unwrap_or_else(Instant::now),
             last_emitted: String::new(),
             last_emitted_replace: false,
+            prev_preview_completed: Vec::new(),
+            prepolish: Arc::new((Mutex::new(PrepolishState::default()), Condvar::new())),
             stream_cache: StreamCache::default(),
         }
+    }
+
+    /// Opportunistically dispatches background pre-polishing on the idle `--rewrite-worker` Unix
+    /// socket for completed leading sentences that have been `LocalAgreement-2` frozen across two
+    /// consecutive previews and are already followed by newer speech (zero visual interruption).
+    fn maybe_dispatch_background_prepolish(&mut self, preview_text: &str) {
+        if self.output_style != VoiceOutputStyle::WrittenPolish {
+            return;
+        }
+        let (completed, trailing) = split_completed_sentences(preview_text);
+        let eligible_len = if trailing.trim().is_empty() {
+            completed.len().saturating_sub(1)
+        } else {
+            completed.len()
+        };
+        for (idx, sent) in completed.iter().take(eligible_len).enumerate() {
+            if sent.chars().count() < 8 || self.prev_preview_completed.get(idx) != Some(sent) {
+                continue;
+            }
+            let reserved = self.prepolish.0.lock().is_ok_and(|mut st| {
+                if st.cache.contains_key(sent) || st.cache.len() >= 16 || st.inflight.len() >= 2 {
+                    return false;
+                }
+                st.inflight.insert(sent.clone())
+            });
+            if !reserved {
+                continue;
+            }
+            let rag_hits = retrieve_pass2_rag_hits(self, sent);
+            let ctx = collect_unified_ctx(&rag_hits, &self.system_prompt);
+            let sent_owned = sent.clone();
+            let hist_owned = self.history_context.clone();
+            let prepolish_ref = Arc::clone(&self.prepolish);
+            let _ = thread::Builder::new()
+                .name("chime-voice-prepolish".into())
+                .spawn(move || {
+                    let polished_opt = chime_rewrite::try_remote_voice_unified_polish_with_history(
+                        &sent_owned,
+                        &ctx,
+                        None,
+                        hist_owned.as_deref(),
+                    )
+                    .filter(|resp| resp.supported && !resp.cancel && !resp.replace_prev)
+                    .and_then(|resp| {
+                        let out = match resp.repaired {
+                            Some(ref edited) if is_safe_semantic_repair_edit(&sent_owned, edited) => {
+                                edited.clone()
+                            }
+                            None => clean_transcript_with_style(
+                                &sent_owned,
+                                VoiceOutputStyle::WrittenPolish,
+                            ),
+                            Some(_) => String::new(),
+                        };
+                        (!out.is_empty()).then_some(out)
+                    });
+                    if let Ok(mut st) = prepolish_ref.0.lock() {
+                        if let Some(polished) = polished_opt {
+                            st.cache.insert(sent_owned.clone(), polished);
+                        }
+                        st.inflight.remove(&sent_owned);
+                        prepolish_ref.1.notify_all();
+                    }
+                });
+        }
+        self.prev_preview_completed = completed;
     }
 
     fn allows_replace(&self, native_written: bool) -> bool {
@@ -2457,9 +2850,11 @@ pub fn run_stdio_worker(idle_timeout: Duration) -> Result<(), VoiceError> {
                         }
                     }
                 }
-                let native_written = engine
-                    .as_ref()
-                    .is_some_and(|e| e.supports_written_style() || e.supports_deliver_mode());
+                let has_pass2_neural = edit_tagger.is_some() || has_unified_polish_backend();
+                let native_written = engine.as_ref().is_some_and(|e| {
+                    DeliveryPipeline::resolve(e, has_pass2_neural, output_style)
+                        .uses_native_written()
+                });
                 current = Some(ActiveUtterance::new(
                     session_id,
                     &system_prompt,
@@ -2505,27 +2900,64 @@ pub fn run_stdio_worker(idle_timeout: Duration) -> Result<(), VoiceError> {
                 if let (Some(eng), Some(utt)) = (engine.as_ref(), current.as_mut()) {
                     let room = utt.max_samples.saturating_sub(utt.total_samples);
                     let take = room.min(samples.len());
-                    utt.active_pcm.extend_from_slice(&samples[..take]);
+                    let accepted_pcm = &samples[..take];
+                    utt.active_pcm.extend_from_slice(accepted_pcm);
                     utt.total_samples += take;
+                    utt.trailing_silence_samples =
+                        trailing_silence_samples_from_tail(&utt.active_pcm);
 
-                    // Keep active decode window bounded on long continuous dictations and
-                    // immediately emit finalized rolling segments for permanent commit so long
-                    // utterances never build a giant fragile `markedText` buffer.
-                    if utt.active_pcm.len() >= MAX_ACTIVE_WINDOW_SAMPLES {
-                        let split = find_low_energy_split(
-                            &utt.active_pcm,
-                            ROLL_MIN_SAMPLES,
-                            ROLL_MAX_SAMPLES,
-                        );
+                    // Zero-bloat long-pause guard: when the active buffer contains ONLY idle
+                    // silence (e.g. while thinking after a pause-commit or before speaking), ring-
+                    // trim dead air down to `0.40 s` so long pauses never accumulate audio or slow
+                    // subsequent recognition.
+                    if utt.last_emitted.is_empty()
+                        && utt.trailing_silence_samples >= utt.active_pcm.len()
+                        && utt.active_pcm.len() > IDLE_SILENCE_RING_SAMPLES * 2
+                    {
+                        let excess = utt.active_pcm.len() - IDLE_SILENCE_RING_SAMPLES;
+                        utt.active_pcm.drain(..excess);
+                        utt.trailing_silence_samples = utt.active_pcm.len();
+                        utt.last_preview_samples = 0;
+                    }
+
+                    // Pause-triggered O(1) semantic checkpoint rolling: when the user has spoken a
+                    // complete sentence (`>= 6 s`, ends cleanly on terminal punctuation) and pauses
+                    // naturally for `>= 0.95 s`, polish and commit that sentence immediately during
+                    // the pause and reset `active_pcm` + `stream_cache` so long multi-sentence
+                    // dictations stay O(1) in latency and memory instead of slowing down over time!
+                    let should_pause_roll = pending_frame.is_none()
+                        && utt.active_pcm.len() >= PAUSE_ROLL_MIN_AUDIO_SAMPLES
+                        && utt.trailing_silence_samples >= PAUSE_ROLL_SILENCE_SAMPLES
+                        && !utt.last_emitted_replace
+                        && utt.last_emitted.chars().count() >= PAUSE_ROLL_MIN_CHARS
+                        && ends_with_terminal_sentence_punct(&utt.last_emitted);
+                    let should_hard_roll = utt.active_pcm.len() >= MAX_ACTIVE_WINDOW_SAMPLES;
+
+                    if should_pause_roll || should_hard_roll {
+                        let (split, is_pause_boundary) = if should_pause_roll {
+                            // Keep a natural 200 ms acoustic tail and discard trailing dead silence.
+                            let keep_tail = SAMPLE_RATE / 5;
+                            let speech_end = utt
+                                .active_pcm
+                                .len()
+                                .saturating_sub(utt.trailing_silence_samples.saturating_sub(keep_tail));
+                            (speech_end.max(SAMPLE_RATE), true)
+                        } else {
+                            (
+                                find_low_energy_split(
+                                    &utt.active_pcm,
+                                    ROLL_MIN_SAMPLES,
+                                    ROLL_MAX_SAMPLES,
+                                ),
+                                false,
+                            )
+                        };
                         let head = &utt.active_pcm[..split];
+                        let has_pass2_neural =
+                            edit_tagger.is_some() || has_unified_polish_backend();
                         let pipeline =
-                            DeliveryPipeline::resolve(eng, edit_tagger.is_some(), utt.output_style);
+                            DeliveryPipeline::resolve(eng, has_pass2_neural, utt.output_style);
                         let eff_prompt = pipeline.pass1_prompt(utt);
-                        // Reuse `utt.stream_cache` (cached 8 s AuT encoder windows + lossless
-                        // `PreviewVerifyDrafter` over the already-previewed prefix) instead of
-                        // cold full-audio `eng.transcribe(head)`, cutting 32 s rolling commits
-                        // from ~2.5–3.5 s down to ~0.25 s so `Fn` key-up never stalls behind a
-                        // synchronous cold decode.
                         if has_speech_energy(head)
                             && let Ok(seg_text) = eng.transcribe_streaming(
                                 head,
@@ -2547,7 +2979,7 @@ pub fn run_stdio_worker(idle_timeout: Duration) -> Result<(), VoiceError> {
                                             utt,
                                             draft,
                                             false,
-                                            false,
+                                            true,
                                             256,
                                         )
                                         .text
@@ -2562,7 +2994,11 @@ pub fn run_stdio_worker(idle_timeout: Duration) -> Result<(), VoiceError> {
                                     )
                                 }
                             };
-                            let cleaned = strip_rolling_chunk_mid_phrase_period(&cleaned);
+                            let cleaned = if is_pause_boundary {
+                                cleaned
+                            } else {
+                                strip_rolling_chunk_mid_phrase_period(&cleaned)
+                            };
                             if !cleaned.is_empty() {
                                 write_json_frame(
                                     &mut stdout,
@@ -2576,10 +3012,23 @@ pub fn run_stdio_worker(idle_timeout: Duration) -> Result<(), VoiceError> {
                         // A multi-segment long dictation is never an in-place short repair of the
                         // prior utterance.
                         utt.prev_commit.clear();
-                        utt.active_pcm.drain(..split);
+                        if is_pause_boundary {
+                            utt.active_pcm.clear();
+                            utt.trailing_silence_samples = 0;
+                        } else {
+                            utt.active_pcm.drain(..split);
+                            utt.trailing_silence_samples =
+                                utt.trailing_silence_samples.min(utt.active_pcm.len());
+                        }
                         utt.last_preview_samples = 0;
                         utt.last_emitted.clear();
                         utt.last_emitted_replace = false;
+                        utt.prev_preview_completed.clear();
+                        if let Ok(mut st) = utt.prepolish.0.lock() {
+                            st.cache.clear();
+                            st.inflight.clear();
+                            utt.prepolish.1.notify_all();
+                        }
                         utt.stream_cache.reset();
                     }
 
@@ -2600,8 +3049,9 @@ pub fn run_stdio_worker(idle_timeout: Duration) -> Result<(), VoiceError> {
                         utt.last_preview_samples = utt.active_pcm.len();
                         let approx_secs = utt.active_pcm.len().div_ceil(SAMPLE_RATE);
                         let preview_budget = (approx_secs * 10 + 12).clamp(24, 160);
+                        let has_pass2_neural = edit_tagger.is_some() || has_unified_polish_backend();
                         let pipeline =
-                            DeliveryPipeline::resolve(eng, edit_tagger.is_some(), utt.output_style);
+                            DeliveryPipeline::resolve(eng, has_pass2_neural, utt.output_style);
                         // For two-pass `mode: deliver` models (Wave 5+), Pass 1 streaming preview
                         // receives ONLY compact bias entities (`system_prompt`) — NEVER `prev:`,
                         // which belongs exclusively to Pass 2 so prior sentences can never leak or
@@ -2610,6 +3060,7 @@ pub fn run_stdio_worker(idle_timeout: Duration) -> Result<(), VoiceError> {
                         let eff_style = pipeline.pass1_postprocess_style();
                         let allow_replace =
                             pipeline == DeliveryPipeline::NativeWritten && utt.allows_replace(true);
+                        let preview_started_at = Instant::now();
                         let cancel = PreviewCancel::new(&control_gen, snap_gen);
                         let preview_res = eng.transcribe_streaming_cancellable(
                             &utt.active_pcm,
@@ -2619,10 +3070,13 @@ pub fn run_stdio_worker(idle_timeout: Duration) -> Result<(), VoiceError> {
                             false,
                             Some(cancel),
                         );
-                        // Stamp cooldown *after* the preview Metal graph finishes so long 1.7B
-                        // previews always leave real GPU idle headroom before the next preview
-                        // (preventing back-to-back GPU saturation that stalls `Flush` on key-up).
-                        utt.last_preview_at = Instant::now();
+                        // Stamp target cadence from preview start (with a tiny 35 ms floor after
+                        // completion) so live text streams smoothly at ~5–7 FPS while `PreviewCancel`
+                        // guarantees instant lock-free preemption on `Fn` key-up `Flush`.
+                        let min_next_stamp = Instant::now()
+                            .checked_sub(preview_interval.saturating_sub(Duration::from_millis(35)))
+                            .unwrap_or(preview_started_at);
+                        utt.last_preview_at = preview_started_at.max(min_next_stamp);
                         match preview_res {
                             Ok(None) => {
                                 // Aborted cleanly because `Flush`/`Cancel` arrived mid-preview;
@@ -2635,15 +3089,17 @@ pub fn run_stdio_worker(idle_timeout: Duration) -> Result<(), VoiceError> {
                                 } else {
                                     let (replace_prev, body) =
                                         parse_replace_output(&tail, allow_replace);
-                                    let combined = clean_transcript_with_style(
-                                        &utt.join_with_prefix(body),
-                                        eff_style,
-                                    );
+                                    let raw_combined = utt.join_with_prefix(body);
+                                    let combined =
+                                        clean_transcript_with_style(&raw_combined, eff_style);
                                     if combined != utt.last_emitted
                                         || replace_prev != utt.last_emitted_replace
                                     {
                                         utt.last_emitted.clone_from(&combined);
                                         utt.last_emitted_replace = replace_prev;
+                                        if !replace_prev {
+                                            utt.maybe_dispatch_background_prepolish(&raw_combined);
+                                        }
                                         write_json_frame(
                                             &mut stdout,
                                             &WorkerMsg::Partial {
@@ -2652,6 +3108,11 @@ pub fn run_stdio_worker(idle_timeout: Duration) -> Result<(), VoiceError> {
                                                 replace_prev,
                                             },
                                         )?;
+                                    } else if !replace_prev && !raw_combined.is_empty() {
+                                        // Even when the tail hasn't changed, a second identical
+                                        // preview freezes leading completed sentences under
+                                        // `LocalAgreement-2` so background pre-polish can start.
+                                        utt.maybe_dispatch_background_prepolish(&raw_combined);
                                     }
                                 }
                             }
@@ -2798,7 +3259,8 @@ fn finish_utterance_inner<W: io::Write>(
     // Pad 200 ms of trailing silence for clean end-of-utterance punctuation.
     final_pcm.resize(final_pcm.len() + SAMPLE_RATE / 5, 0.0);
 
-    let pipeline = DeliveryPipeline::resolve(eng, edit_tagger.is_some(), utt.output_style);
+    let has_pass2_neural = edit_tagger.is_some() || has_unified_polish_backend();
+    let pipeline = DeliveryPipeline::resolve(eng, has_pass2_neural, utt.output_style);
     let allow_replace = utt.allows_replace(pipeline.uses_native_written());
 
     match pipeline {
@@ -3446,12 +3908,149 @@ mod tests {
             STREAM_PREVIEW_INTERVAL
         );
         assert_eq!(
-            effective_preview_interval(SAMPLE_RATE * 6),
+            effective_preview_interval(SAMPLE_RATE * 8),
             STREAM_PREVIEW_INTERVAL_MEDIUM
         );
         assert_eq!(
             effective_preview_interval(SAMPLE_RATE * 15),
             STREAM_PREVIEW_INTERVAL_LONG
         );
+    }
+
+    #[test]
+    fn dir_supports_unified_polish_reads_lora_capability_without_loading_weights()
+    -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        assert!(!dir_supports_unified_polish(dir.path()));
+
+        std::fs::write(dir.path().join("rewrite_lora.safetensors"), b"stub")?;
+        std::fs::write(
+            dir.path().join("rewrite_lora_config.json"),
+            r#"{"rank": 16, "alpha": 32, "supports_unified_polish": false}"#,
+        )?;
+        assert!(!dir_supports_unified_polish(dir.path()));
+
+        std::fs::write(
+            dir.path().join("rewrite_lora_config.json"),
+            r#"{"rank": 16, "alpha": 32, "supports_unified_polish": true}"#,
+        )?;
+        assert!(dir_supports_unified_polish(dir.path()));
+        // Single neural decision authority invariant: when `TwoPassDeliver` is selected (whether
+        // via `supports_unified_polish` or `edit_tagger`), `uses_native_written()` MUST be true so
+        // downstream legacy `BI-12L` text homophone swapping is strictly bypassed.
+        assert!(DeliveryPipeline::TwoPassDeliver.uses_native_written());
+        Ok(())
+    }
+
+    #[test]
+    fn pause_roll_sentence_boundary_and_silence_tracker_behave_cleanly() {
+        assert!(ends_with_terminal_sentence_punct("这块儿需要好好想一想。"));
+        assert!(ends_with_terminal_sentence_punct("对吧？"));
+        assert!(ends_with_terminal_sentence_punct("Done!"));
+        assert!(ends_with_terminal_sentence_punct("Let's ship it."));
+        assert!(!ends_with_terminal_sentence_punct("我觉得可以发0.32"));
+        assert!(!ends_with_terminal_sentence_punct("如果用户长时间的停顿，"));
+        assert!(!ends_with_terminal_sentence_punct("让这个过程"));
+
+        let mut pcm: Vec<f32> = Vec::new();
+        // Simulate continuous speech delivered in tiny 32 ms CoreAudio callbacks (512 samples):
+        // trailing silence MUST remain 0 while speaking continuously!
+        let speech_cb: Vec<f32> = (0u16..512)
+            .map(|i| 0.05 * (f32::from(i) * 0.2).sin())
+            .collect();
+        for _ in 0..40 {
+            pcm.extend_from_slice(&speech_cb);
+            assert_eq!(trailing_silence_samples_from_tail(&pcm), 0);
+        }
+        // Short 0.6 s pause must NOT trigger pause-roll.
+        pcm.extend(std::iter::repeat_n(0.0_f32, (SAMPLE_RATE * 60) / 100));
+        assert!(trailing_silence_samples_from_tail(&pcm) < PAUSE_ROLL_SILENCE_SAMPLES);
+        // Genuine 1.8 s long pause crosses PAUSE_ROLL_SILENCE_SAMPLES cleanly.
+        pcm.extend(std::iter::repeat_n(0.0_f32, (SAMPLE_RATE * 120) / 100));
+        assert!(trailing_silence_samples_from_tail(&pcm) >= PAUSE_ROLL_SILENCE_SAMPLES);
+    }
+
+    #[test]
+    fn parse_prompt_payload_extracts_history_without_leaking_to_pass1() {
+        let raw = "Rust, Clippy\nmemory: Chime, Qwen3\nhistory: 第一轮对话。\\n第二轮对话。";
+        let parsed = parse_prompt_payload(raw);
+        assert_eq!(parsed.pass1_prompt, "Rust, Clippy");
+        assert!(!parsed.pass1_prompt.contains("第一轮对话"));
+        assert_eq!(
+            parsed.history_context.as_deref(),
+            Some("第一轮对话。\n第二轮对话。")
+        );
+    }
+
+    #[test]
+    fn split_completed_sentences_and_stitch_handle_decimals_quotes_and_ascii() {
+        let (done, tail) = split_completed_sentences(
+            "我们刚刚发布了v0.32.1版本。然后准备做v0.33“历史上下文”！接着验证一下",
+        );
+        assert_eq!(
+            done,
+            vec![
+                "我们刚刚发布了v0.32.1版本。",
+                "然后准备做v0.33“历史上下文”！"
+            ]
+        );
+        assert_eq!(tail, "接着验证一下");
+
+        let (en_done, en_tail) =
+            split_completed_sentences("Ship v0.32.1 now. Check latency! Still talking");
+        assert_eq!(en_done, vec!["Ship v0.32.1 now.", "Check latency!"]);
+        assert_eq!(en_tail, "Still talking");
+
+        assert_eq!(
+            stitch_polished_segments("第一句。", "第二句。"),
+            "第一句。第二句。"
+        );
+        assert_eq!(
+            stitch_polished_segments("First sentence.", "Second sentence."),
+            "First sentence. Second sentence."
+        );
+    }
+
+    #[test]
+    fn resolve_prepolished_prefix_reuses_cache_joins_inflight_and_protects_short_prev_repairs() {
+        let state = Arc::new((Mutex::new(PrepolishState::default()), Condvar::new()));
+        let s1 = "第一句已经说完了，而且长度足够触发后台预润色。";
+        let s2 = "第二句也在后台刚刚开始处理中，马上就要完成了。";
+        let s3 = "最后这一句刚刚说完。";
+        let long_draft = format!("{s1}{s2}{s3}");
+
+        if let Ok(mut st) = state.0.lock() {
+            st.cache.insert(s1.to_string(), "第一句已润色。".to_string());
+            st.inflight.insert(s2.to_string());
+        }
+
+        // Short utterance with `has_prev_commit == true` must NOT consume prepolish cache so
+        // cross-turn `REPLACE:` can inspect `prev_commit`.
+        let short_draft = "不对，改一下。好的。";
+        let (short_pre, short_rem) =
+            resolve_prepolished_prefix(&state, short_draft, true, Duration::from_millis(20));
+        assert!(short_pre.is_none());
+        assert_eq!(short_rem, short_draft);
+
+        // Spawn a thread that finishes `s2` after 25 ms and wakes the `Condvar`.
+        let bg = Arc::clone(&state);
+        let s2_owned = s2.to_string();
+        let handle = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(25));
+            if let Ok(mut st) = bg.0.lock() {
+                st.cache
+                    .insert(s2_owned.clone(), "第二句已润色。".to_string());
+                st.inflight.remove(&s2_owned);
+                bg.1.notify_all();
+            }
+        });
+
+        // Even with `has_prev_commit == true`, a long multi-sentence paragraph (>= 36 chars)
+        // reuses `s1` from cache, waits cleanly for in-flight `s2`, and leaves only `s3` for fn_up!
+        let (pre, rem) =
+            resolve_prepolished_prefix(&state, &long_draft, true, Duration::from_millis(300));
+        assert!(handle.join().is_ok());
+        assert_eq!(pre.as_deref(), Some("第一句已润色。第二句已润色。"));
+        assert_eq!(rem, s3);
     }
 }
