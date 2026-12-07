@@ -275,6 +275,10 @@ public struct ChimeConfigDTO: Codable, Sendable, Equatable {
     public var candidate_font_size: Int
     public var candidate_layout: String
     public var candidate_theme: String
+    public var candidate_material: String
+    public var candidate_panel_radius: Double
+    public var candidate_padding_v: Double
+    public var candidate_padding_h: Double
     public var auto_check_updates: Bool
     public var network_proxy: String
     public var date_time_shortcuts: Bool
@@ -309,6 +313,10 @@ public struct ChimeConfigDTO: Codable, Sendable, Equatable {
         candidate_font_size: 15,
         candidate_layout: "horizontal",
         candidate_theme: "system",
+        candidate_material: "vibrancy",
+        candidate_panel_radius: 11.0,
+        candidate_padding_v: 7.0,
+        candidate_padding_h: 10.0,
         auto_check_updates: true,
         network_proxy: "",
         date_time_shortcuts: true,
@@ -344,6 +352,10 @@ public struct ChimeConfigDTO: Codable, Sendable, Equatable {
         candidate_font_size: Int,
         candidate_layout: String,
         candidate_theme: String = "system",
+        candidate_material: String = "vibrancy",
+        candidate_panel_radius: Double = 11.0,
+        candidate_padding_v: Double = 7.0,
+        candidate_padding_h: Double = 10.0,
         auto_check_updates: Bool,
         network_proxy: String = "",
         date_time_shortcuts: Bool = true,
@@ -377,6 +389,10 @@ public struct ChimeConfigDTO: Codable, Sendable, Equatable {
         self.candidate_font_size = candidate_font_size
         self.candidate_layout = candidate_layout
         self.candidate_theme = candidate_theme
+        self.candidate_material = candidate_material
+        self.candidate_panel_radius = candidate_panel_radius
+        self.candidate_padding_v = candidate_padding_v
+        self.candidate_padding_h = candidate_padding_h
         self.auto_check_updates = auto_check_updates
         self.network_proxy = network_proxy
         self.date_time_shortcuts = date_time_shortcuts
@@ -413,6 +429,10 @@ public struct ChimeConfigDTO: Codable, Sendable, Equatable {
         self.candidate_font_size = try c.decodeIfPresent(Int.self, forKey: .candidate_font_size) ?? 15
         self.candidate_layout = try c.decodeIfPresent(String.self, forKey: .candidate_layout) ?? "horizontal"
         self.candidate_theme = try c.decodeIfPresent(String.self, forKey: .candidate_theme) ?? "system"
+        self.candidate_material = try c.decodeIfPresent(String.self, forKey: .candidate_material) ?? "vibrancy"
+        self.candidate_panel_radius = try c.decodeIfPresent(Double.self, forKey: .candidate_panel_radius) ?? 11.0
+        self.candidate_padding_v = try c.decodeIfPresent(Double.self, forKey: .candidate_padding_v) ?? 7.0
+        self.candidate_padding_h = try c.decodeIfPresent(Double.self, forKey: .candidate_padding_h) ?? 10.0
         self.auto_check_updates = try c.decodeIfPresent(Bool.self, forKey: .auto_check_updates) ?? true
         self.network_proxy = try c.decodeIfPresent(String.self, forKey: .network_proxy) ?? ""
         self.date_time_shortcuts = try c.decodeIfPresent(Bool.self, forKey: .date_time_shortcuts) ?? true
@@ -502,6 +522,8 @@ public final class ChimeEngineBridge {
             ChimeNetworkProxy.setProxyURL(cfg.network_proxy)
             CandidatePanel.shared.applyTheme(id: cfg.candidate_theme)
             StatusToastPanel.shared.applyTheme(id: cfg.candidate_theme)
+            CandidatePanel.shared.applyAppearance(cfg)
+            StatusToastPanel.shared.applyAppearance(cfg)
         }
 
         CandidatePanel.shared.onSelectCandidate = { [weak self] pageRelIdx in
@@ -1458,6 +1480,8 @@ public final class ChimeEngineBridge {
             ChimeNetworkProxy.setProxyURL(config.network_proxy)
             CandidatePanel.shared.applyTheme(id: config.candidate_theme)
             StatusToastPanel.shared.applyTheme(id: config.candidate_theme)
+            CandidatePanel.shared.applyAppearance(config)
+            StatusToastPanel.shared.applyAppearance(config)
         }
         return ok
     }
@@ -1491,6 +1515,8 @@ public final class ChimeEngineBridge {
             ChimeNetworkProxy.setProxyURL(cfg.network_proxy)
             CandidatePanel.shared.applyTheme(id: cfg.candidate_theme)
             StatusToastPanel.shared.applyTheme(id: cfg.candidate_theme)
+            CandidatePanel.shared.applyAppearance(cfg)
+            StatusToastPanel.shared.applyAppearance(cfg)
         }
     }
 

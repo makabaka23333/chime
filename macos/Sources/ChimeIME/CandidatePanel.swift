@@ -214,10 +214,15 @@ public final class CandidatePanel: NSPanel {
     public var onTogglePunctuation: (() -> Void)?
     public var onToggleEnglish: (() -> Void)?
 
-    private let vibrancy = NSVisualEffectView()
-    private let tintOverlay = NSView()
+    private let backdrop = PanelBackdrop(appearance: .default)
     private let rootStack = NSStackView()
     private var theme: CandidateThemePalette = .system
+    private var chromeAppearance: PanelAppearance = .default
+    private var cornerStyle: CornerStyle = .fallback
+    /// Cell height from the last render, so `applyAppearance` can re-derive radii without a response.
+    private var lastCellHeight: CGFloat = 30
+    /// Bleed used for the frame we last set; a material switch mid-session must not shift the anchor.
+    private var lastBleedInset: CGFloat = 0
 
     // Composition-session anchor state (cleared on `hide()`)
     private var sessionAnchorCaret: NSRect?
@@ -251,12 +256,54 @@ public final class CandidatePanel: NSPanel {
         refreshChromeColors()
     }
 
+    /// Applies material, corner radii and paddings. Orthogonal to `applyTheme(id:)`: the palette
+    /// picks the colors, this picks the chrome, so the two can be set independently.
+    public func applyAppearance(_ config: ChimeConfigDTO) {
+        let next = CandidateAppearance.make(from: config)
+        chromeAppearance = next
+        backdrop.update(next)
+        rootStack.edgeInsets = backdrop.contentInsets
+        self.lastRenderedSnapshot = nil
+        recomputeCornerStyle()
+        // A material switch changes the bleed, so the frame has to be re-derived from the content.
+        relayoutFrame()
+    }
+
     private func refreshChromeColors() {
-        let appearance = self.effectiveAppearance
-        appearance.performAsCurrentDrawingAppearance {
-            vibrancy.layer?.borderColor = theme.borderColor.cgColor
-            tintOverlay.layer?.backgroundColor = theme.panelTint.cgColor
-        }
+        backdrop.applyChromeColors(tint: theme.panelTint, border: theme.borderColor)
+    }
+
+    /// Cell and badge radii are clamped against real heights, which only the last render knows.
+    private func recomputeCornerStyle() {
+        cornerStyle = backdrop.resolvedCornerStyle(cellHeight: lastCellHeight)
+    }
+
+    /// Re-derives the window frame from the current content, keeping the glass edge where the
+    /// anchor math put it: the window grows outward by the bleed, never inward.
+    private func relayoutFrame() {
+        guard isVisible else { return }
+        rootStack.layoutSubtreeIfNeeded()
+        let fitting = NSSize(
+            width: ceil(rootStack.fittingSize.width),
+            height: ceil(rootStack.fittingSize.height)
+        )
+        let inset = backdrop.bleedInset
+        setFrame(
+            NSRect(
+                x: frame.origin.x - (inset - lastBleedInset),
+                y: frame.origin.y - (inset - lastBleedInset),
+                width: fitting.width + inset * 2,
+                height: fitting.height + inset * 2
+            ),
+            display: true
+        )
+        lastBleedInset = inset
+        refreshWindowShadow()
+    }
+
+    /// Glass carries its own lit edge, so the solid window shadow would read as a fake dark plate.
+    private func refreshWindowShadow() {
+        hasShadow = backdrop.shouldSuppressWindowShadow ? false : chromeAppearance.shadowEnabled
     }
 
     private init() {
@@ -272,38 +319,17 @@ public final class CandidatePanel: NSPanel {
         self.hasShadow = true
         self.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
 
-        vibrancy.material = .popover
-        vibrancy.blendingMode = .behindWindow
-        vibrancy.state = .active
-        vibrancy.wantsLayer = true
-        vibrancy.layer?.cornerRadius = 11.0
-        vibrancy.layer?.masksToBounds = true
-        vibrancy.layer?.borderWidth = 0.75
-        vibrancy.layer?.borderColor = theme.borderColor.cgColor
-
-        tintOverlay.wantsLayer = true
-        tintOverlay.layer?.backgroundColor = theme.panelTint.cgColor
-        tintOverlay.translatesAutoresizingMaskIntoConstraints = false
-
         rootStack.orientation = .vertical
         rootStack.alignment = .leading
         rootStack.spacing = 6
-        rootStack.edgeInsets = NSEdgeInsets(top: 7, left: 10, bottom: 7, right: 10)
+        rootStack.edgeInsets = backdrop.contentInsets
         rootStack.translatesAutoresizingMaskIntoConstraints = false
 
-        vibrancy.addSubview(tintOverlay)
-        vibrancy.addSubview(rootStack)
-        NSLayoutConstraint.activate([
-            tintOverlay.leadingAnchor.constraint(equalTo: vibrancy.leadingAnchor),
-            tintOverlay.trailingAnchor.constraint(equalTo: vibrancy.trailingAnchor),
-            tintOverlay.topAnchor.constraint(equalTo: vibrancy.topAnchor),
-            tintOverlay.bottomAnchor.constraint(equalTo: vibrancy.bottomAnchor),
-            rootStack.leadingAnchor.constraint(equalTo: vibrancy.leadingAnchor),
-            rootStack.trailingAnchor.constraint(equalTo: vibrancy.trailingAnchor),
-            rootStack.topAnchor.constraint(equalTo: vibrancy.topAnchor),
-            rootStack.bottomAnchor.constraint(equalTo: vibrancy.bottomAnchor)
-        ])
-        self.contentView = vibrancy
+        // The backdrop owns the tint overlay and the material view; only the stack is ours.
+        backdrop.install(contentHost: rootStack)
+        // Never touch the container's autoresizing: it must track the window frame or content stops resizing.
+        self.contentView = backdrop.container
+        refreshChromeColors()
     }
 
     override public var canBecomeKey: Bool { false }
@@ -346,6 +372,8 @@ public final class CandidatePanel: NSPanel {
         rootStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
         let fontSize = CGFloat(max(13, min(28, response.candidate_font_size)))
         let lockedCellHeight = ceil(fontSize * 1.48) + 8.0
+        lastCellHeight = lockedCellHeight
+        recomputeCornerStyle()
 
         if candidates.isEmpty && !response.ghost_text.isEmpty {
             rootStack.addArrangedSubview(
@@ -361,6 +389,11 @@ public final class CandidatePanel: NSPanel {
         let rawFitting = rootStack.fittingSize
         let fitting = NSSize(width: ceil(rawFitting.width), height: ceil(rawFitting.height))
 
+        // All anchor math below stays in *content* rect terms; the bleed is added only at setFrame.
+        let bleed = backdrop.bleedInset
+        // The previous window frame minus its bleed, so the locked-position path compares like for like.
+        let previousContentX = previousFrame.origin.x + lastBleedInset
+
         let origin: NSPoint
         if preservePosition && wasVisible, let lockedAnchor = sessionAnchorCaret {
             // Async Route A refresh: keep the exact vertical anchor & top-left horizontal origin
@@ -368,7 +401,7 @@ public final class CandidatePanel: NSPanel {
             let screen = Self.screen(for: lockedAnchor.origin)
             let visible = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
             let placedAbove = sessionPlacedAbove ?? false
-            var x = previousFrame.origin.x
+            var x = previousContentX
             if x + fitting.width > visible.maxX - 8.0 {
                 x = max(visible.minX + 8.0, visible.maxX - fitting.width - 8.0)
             }
@@ -394,7 +427,14 @@ public final class CandidatePanel: NSPanel {
             origin = computedOrigin
         }
 
-        let targetFrame = NSRect(origin: origin, size: fitting)
+        // Grow outward around the content rect so the glass edge lands where the anchor math put it.
+        let targetFrame = NSRect(
+            x: origin.x - bleed,
+            y: origin.y - bleed,
+            width: fitting.width + bleed * 2,
+            height: fitting.height + bleed * 2
+        )
+        refreshWindowShadow()
         if !wasVisible || abs(previousFrame.origin.x - targetFrame.origin.x) > 0.5
             || abs(previousFrame.origin.y - targetFrame.origin.y) > 0.5
             || abs(previousFrame.size.width - targetFrame.size.width) > 0.5
@@ -404,6 +444,7 @@ public final class CandidatePanel: NSPanel {
         } else {
             self.contentView?.needsDisplay = true
         }
+        lastBleedInset = bleed
         if !wasVisible {
             self.orderFrontRegardless()
         }
@@ -513,7 +554,8 @@ public final class CandidatePanel: NSPanel {
 
             let expandBtn = buildSmallButton(
                 title: "⌄",
-                tooltip: "按下键 ↓ 展开 5×5 候选面板"
+                tooltip: "按下键 ↓ 展开 5×5 候选面板",
+                symbolName: "chevron.down"
             ) { [weak self] in
                 self?.onToggleGrid?()
             }
@@ -636,7 +678,7 @@ public final class CandidatePanel: NSPanel {
             self?.onSelectCandidate?(clickedIdx)
         }
         container.wantsLayer = true
-        container.layer?.cornerRadius = 6.0
+        cornerStyle.applyCell(to: container.layer)
         self.effectiveAppearance.performAsCurrentDrawingAppearance {
             container.layer?.backgroundColor = baseBg.cgColor
         }
@@ -706,7 +748,7 @@ public final class CandidatePanel: NSPanel {
     private func makeTagBadge(text: String, accent: Bool) -> NSView {
         let box = NSView()
         box.wantsLayer = true
-        box.layer?.cornerRadius = 5.0
+        cornerStyle.applyBadge(to: box.layer)
         let badgeColor = accent ? theme.accentColor : theme.secondaryText
         self.effectiveAppearance.performAsCurrentDrawingAppearance {
             box.layer?.backgroundColor = badgeColor.withAlphaComponent(0.16).cgColor
@@ -727,29 +769,52 @@ public final class CandidatePanel: NSPanel {
         return box
     }
 
+    /// `symbolName` renders an SF Symbol instead of a title. The `⌄` glyph sits 3.73pt off its em-box
+    /// center at 11pt, so a text label can never look centered; `chevron.down` has a tight 12x8 box.
     private func buildSmallButton(
         title: String,
         tooltip: String,
+        symbolName: String? = nil,
         action: @escaping () -> Void
     ) -> NSView {
         let btn = ClickableActionView(hoverEnabled: true, onClick: action)
         btn.toolTip = tooltip
         btn.wantsLayer = true
-        btn.layer?.cornerRadius = 5.0
+        cornerStyle.applyBadge(to: btn.layer)
         self.effectiveAppearance.performAsCurrentDrawingAppearance {
             btn.layer?.backgroundColor = theme.normalHoverBackground.cgColor
         }
 
-        let lbl = NSTextField(labelWithString: title)
-        lbl.font = NSFont.systemFont(ofSize: 11, weight: .medium)
-        lbl.textColor = theme.secondaryText
-        lbl.translatesAutoresizingMaskIntoConstraints = false
-        btn.addSubview(lbl)
-        NSLayoutConstraint.activate([
-            lbl.leadingAnchor.constraint(equalTo: btn.leadingAnchor, constant: 6),
-            lbl.trailingAnchor.constraint(equalTo: btn.trailingAnchor, constant: -6),
-            lbl.topAnchor.constraint(equalTo: btn.topAnchor, constant: 3),
-            lbl.bottomAnchor.constraint(equalTo: btn.bottomAnchor, constant: -3)
+        let font = NSFont.systemFont(ofSize: 11, weight: .medium)
+        let content: NSView
+        var extraConstraints: [NSLayoutConstraint] = []
+        if let symbolName {
+            let icon = NSImageView()
+            icon.image = NSImage(systemSymbolName: symbolName, accessibilityDescription: title)?
+                .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 11, weight: .medium))
+            icon.contentTintColor = theme.secondaryText
+            // A symbol's intrinsic height is the image, not the font, so borrow a text label's height.
+            let probe = NSTextField(labelWithString: title)
+            probe.font = font
+            // Read the probe as a constant: a constraint to a detached view dangles once ARC frees it.
+            extraConstraints.append(
+                icon.heightAnchor.constraint(equalToConstant: ceil(probe.intrinsicContentSize.height))
+            )
+            content = icon
+        } else {
+            let lbl = NSTextField(labelWithString: title)
+            lbl.font = font
+            lbl.textColor = theme.secondaryText
+            content = lbl
+        }
+        content.translatesAutoresizingMaskIntoConstraints = false
+        btn.addSubview(content)
+        NSLayoutConstraint.activate(extraConstraints + [
+            content.leadingAnchor.constraint(equalTo: btn.leadingAnchor, constant: 6),
+            content.trailingAnchor.constraint(equalTo: btn.trailingAnchor, constant: -6),
+            // Top/bottom (not centerY) give the button its height; a symbol centers itself inside.
+            content.topAnchor.constraint(equalTo: btn.topAnchor, constant: 3),
+            content.bottomAnchor.constraint(equalTo: btn.bottomAnchor, constant: -3)
         ])
         return btn
     }
@@ -814,23 +879,41 @@ public final class CandidatePanel: NSPanel {
 public final class StatusToastPanel: NSPanel {
     public static let shared = StatusToastPanel()
 
-    private let vibrancy = NSVisualEffectView()
-    private let tintOverlay = NSView()
+    private let backdrop = PanelBackdrop(appearance: PanelAppearance(usesHUDMaterial: true))
+    private let labelHost = NSView()
     private let label = NSTextField(labelWithString: "中")
+    private var labelPadding: [NSLayoutConstraint] = []
     private var dismissTask: Task<Void, Never>?
     private var theme: CandidateThemePalette = .system
+    private var chromeAppearance: PanelAppearance = PanelAppearance(usesHUDMaterial: true)
 
     public func applyTheme(id: String) {
         self.theme = CandidateThemePalette.resolve(id)
         refreshChromeColors()
     }
 
+    /// Follows the candidate panel's material, radius and padding so the pill never drifts into a
+    /// different visual language from the bar it belongs to.
+    public func applyAppearance(_ config: ChimeConfigDTO) {
+        var next = CandidateAppearance.make(from: config)
+        next.usesHUDMaterial = true
+        chromeAppearance = next
+        backdrop.update(next)
+        applyLabelPadding()
+    }
+
     private func refreshChromeColors() {
-        self.effectiveAppearance.performAsCurrentDrawingAppearance {
-            vibrancy.layer?.borderColor = theme.borderColor.cgColor
-            tintOverlay.layer?.backgroundColor = theme.panelTint.cgColor
-        }
+        backdrop.applyChromeColors(tint: theme.panelTint, border: theme.borderColor)
         label.textColor = theme.primaryText
+    }
+
+    private func applyLabelPadding() {
+        // Order matches construction: [leading, trailing, top, bottom].
+        guard labelPadding.count == 4 else { return }
+        labelPadding[0].constant = chromeAppearance.paddingH
+        labelPadding[1].constant = -chromeAppearance.paddingH
+        labelPadding[2].constant = chromeAppearance.paddingV
+        labelPadding[3].constant = -chromeAppearance.paddingV
     }
 
     private init() {
@@ -847,37 +930,26 @@ public final class StatusToastPanel: NSPanel {
         self.ignoresMouseEvents = true
         self.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
 
-        vibrancy.material = .hudWindow
-        vibrancy.blendingMode = .behindWindow
-        vibrancy.state = .active
-        vibrancy.wantsLayer = true
-        vibrancy.layer?.cornerRadius = 8.0
-        vibrancy.layer?.masksToBounds = true
-        vibrancy.layer?.borderWidth = 0.75
-        vibrancy.layer?.borderColor = theme.borderColor.cgColor
-
-        tintOverlay.wantsLayer = true
-        tintOverlay.layer?.backgroundColor = theme.panelTint.cgColor
-        tintOverlay.translatesAutoresizingMaskIntoConstraints = false
-
         label.font = NSFont.systemFont(ofSize: 14, weight: .semibold)
         label.textColor = theme.primaryText
         label.alignment = .center
         label.translatesAutoresizingMaskIntoConstraints = false
-        vibrancy.addSubview(tintOverlay)
-        vibrancy.addSubview(label)
 
-        NSLayoutConstraint.activate([
-            tintOverlay.leadingAnchor.constraint(equalTo: vibrancy.leadingAnchor),
-            tintOverlay.trailingAnchor.constraint(equalTo: vibrancy.trailingAnchor),
-            tintOverlay.topAnchor.constraint(equalTo: vibrancy.topAnchor),
-            tintOverlay.bottomAnchor.constraint(equalTo: vibrancy.bottomAnchor),
-            label.leadingAnchor.constraint(equalTo: vibrancy.leadingAnchor, constant: 10),
-            label.trailingAnchor.constraint(equalTo: vibrancy.trailingAnchor, constant: -10),
-            label.topAnchor.constraint(equalTo: vibrancy.topAnchor, constant: 6),
-            label.bottomAnchor.constraint(equalTo: vibrancy.bottomAnchor, constant: -6)
-        ])
-        self.contentView = vibrancy
+        labelHost.translatesAutoresizingMaskIntoConstraints = false
+        labelHost.addSubview(label)
+        labelPadding = [
+            label.leadingAnchor.constraint(equalTo: labelHost.leadingAnchor, constant: chromeAppearance.paddingH),
+            label.trailingAnchor.constraint(equalTo: labelHost.trailingAnchor, constant: -chromeAppearance.paddingH),
+            label.topAnchor.constraint(equalTo: labelHost.topAnchor, constant: chromeAppearance.paddingV),
+            label.bottomAnchor.constraint(equalTo: labelHost.bottomAnchor, constant: -chromeAppearance.paddingV)
+        ]
+        NSLayoutConstraint.activate(labelPadding)
+
+        // The backdrop owns the tint overlay; only the label host is ours.
+        backdrop.install(contentHost: labelHost)
+        // Never touch the container's autoresizing: it must track the window frame or content stops resizing.
+        self.contentView = backdrop.container
+        refreshChromeColors()
     }
 
     override public var canBecomeKey: Bool { false }
@@ -890,12 +962,23 @@ public final class StatusToastPanel: NSPanel {
         CATransaction.setDisableActions(true)
         refreshChromeColors()
         label.stringValue = badge
-        self.contentView?.layoutSubtreeIfNeeded()
-        let rawFitting = self.contentView?.fittingSize ?? NSSize(width: 44, height: 30)
+        labelHost.layoutSubtreeIfNeeded()
+        let rawFitting = labelHost.fittingSize
         let fitting = NSSize(width: ceil(rawFitting.width), height: ceil(rawFitting.height))
         let origin = CandidatePanel.clampedOrigin(size: fitting, caretRect: caretRect)
+        // Grow outward around the content rect, as `CandidatePanel.update` does, so the pill stays put.
+        let bleed = backdrop.bleedInset
+        hasShadow = backdrop.shouldSuppressWindowShadow ? false : chromeAppearance.shadowEnabled
         self.alphaValue = 1.0
-        self.setFrame(NSRect(origin: origin, size: fitting), display: true)
+        self.setFrame(
+            NSRect(
+                x: origin.x - bleed,
+                y: origin.y - bleed,
+                width: fitting.width + bleed * 2,
+                height: fitting.height + bleed * 2
+            ),
+            display: true
+        )
         self.orderFrontRegardless()
         CATransaction.commit()
 
