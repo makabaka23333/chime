@@ -100,53 +100,9 @@ bool chime_set_config_json(ChimeEngineHandle *engine, const char *config_json);
 char *chime_get_status_json(ChimeEngineHandle *engine);
 size_t chime_ingest_live_context_text(ChimeEngineHandle *engine, const char *text);
 void chime_clear_live_context(ChimeEngineHandle *engine);
-    ChimeEngineHandle *engine,
-    uint64_t session_id,
-    const char *surrounding_text
-);
-    ChimeEngineHandle *engine,
-    uint64_t session_id,
-    const char *transcript,
-    bool native_written
-);
-    ChimeEngineHandle *engine,
-    uint64_t session_id,
-    const char *committed
-);
-    ChimeEngineHandle *engine,
-    uint64_t session_id,
-    const char *old_text,
-    const char *new_text
-);
-    ChimeEngineHandle *engine,
-    uint64_t session_id,
-    const char *payload_json
-);
 
-    const char *executable_path,
-    const char *model_dir,
-    const char *system_prompt,
-    const char *prev_commit,
-    bool live_preview,
-    uint64_t max_record_secs,
-    const char *output_style
-);
-
-    const float *samples,
-    size_t len
-);
-    const char *system_prompt,
-    const char *output_style
-);
 
 uint32_t chime_engine_valid_next_pinyin_keys(ChimeEngineHandle *engine, uint64_t session_id);
-    const char *selected_text,
-    const char *spoken_utterance,
-);
-    const char *raw_text,
-    const char *output_style,
-    bool pangu_spacing
-);
 char *chime_runtime_counters_json(ChimeEngineHandle *engine);
 bool chime_has_pending_async_work(ChimeEngineHandle *engine, uint64_t session_id);
 
