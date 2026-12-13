@@ -1,7 +1,5 @@
 use super::*;
-use crate::voice_bridge::{
-    generate_filler_deletion_proposals, is_high_information_entity, is_phonetic_repair_of_voice,
-    strip_custom_voice_fillers,
+use crate::entity_intel::is_high_information_entity;
 };
 
 fn key(ascii_char: u8, key_code: u16) -> KeyEvent {
@@ -701,216 +699,6 @@ fn test_should_suggest_offline_emoji_and_kaomoji_cleanly() {
 }
 
 #[test]
-fn test_voice_custom_fillers_and_proposals() {
-    // Custom fillers strip unquoted occurrences and clean dangling commas while preserving
-    // quoted mentions.
-    assert_eq!(
-        strip_custom_voice_fillers("可以，那个发布了。", "那个, 就是说"),
-        "可以发布了。"
-    );
-    assert_eq!(
-        strip_custom_voice_fillers("我说的词儿是“那个”，可以发布了。", "那个"),
-        "我说的词儿是“那个”，可以发布了。"
-    );
-    // Never erase the entire utterance if it only contains the custom filler.
-    assert_eq!(strip_custom_voice_fillers("那个。", "那个"), "那个。");
-
-    // Ambiguous filler proposal generator produces clean deletion variants outside quotes.
-    let props = generate_filler_deletion_proposals("可以，那个发布了。");
-    assert!(
-        props.iter().any(|p| p == "可以发布了。"),
-        "expected filler deletion proposal in {props:?}"
-    );
-    let quoted_props = generate_filler_deletion_proposals("我说的词儿是“那个”。");
-    assert!(
-        quoted_props.is_empty(),
-        "quoted filler must not generate deletion proposals: {quoted_props:?}"
-    );
-}
-
-#[test]
-#[allow(clippy::too_many_lines)]
-fn test_voice_closed_loop_entities_diff_and_phonetic_repair() {
-    let mut engine = ChimeEngine::new(ChimeConfig::default());
-    engine
-        .lexicon
-        .insert_pinyin_word("我们", "wo men", -2.5, false);
-    engine
-        .lexicon
-        .insert_pinyin_word("基座", "ji zuo", -6.2, false);
-    engine
-        .lexicon
-        .insert_pinyin_word("瘦金体", "shou jin ti", -6.8, false);
-
-    // Information-theoretic entity selection: rare 2-char domain words & ASCII pass, common
-    // high-frequency 2-char stopwords (`我们`) and 2-letter English stopwords (`is`) do not.
-    assert!(is_high_information_entity(&engine.lexicon, "基座"));
-    assert!(is_high_information_entity(&engine.lexicon, "苹方"));
-    assert!(is_high_information_entity(&engine.lexicon, "Fn"));
-    assert!(!is_high_information_entity(&engine.lexicon, "我们"));
-    assert!(!is_high_information_entity(&engine.lexicon, "is"));
-
-    // Pre-speech surrounding document context extracts high-surprisal entities.
-    let sid = engine.create_session("com.apple.TextEdit");
-    let prompt = engine.voice_bias_prompt_with_context(
-        sid,
-        "我们在讨论北宋徽宗皇帝的瘦金体和基座字体，以及 Fn 键在 Qwen3-ASR 里的触发。",
-        1_700_000_000,
-    );
-    assert!(prompt.contains("瘦金体"), "prompt={prompt}");
-    assert!(prompt.contains("基座"), "prompt={prompt}");
-    assert!(prompt.contains("Fn"), "prompt={prompt}");
-    assert!(prompt.contains("Qwen3-ASR"), "prompt={prompt}");
-    assert!(!prompt.contains("我们"), "prompt={prompt}");
-
-    // Pure-voice `[REPLACE]` diff extraction & immediate bias promotion.
-    let learned_fn = engine.record_voice_correction(
-        sid,
-        "因为我们在说话的时候是一直摁住F1的。",
-        "因为我们在说话的时候是一直摁住Fn的。",
-        1_700_000_010,
-    );
-    assert_eq!(learned_fn.as_deref(), Some("Fn"));
-
-    let learned_jz = engine.record_voice_correction(sid, "机作字体。", "基座字体。", 1_700_000_020);
-    assert_eq!(learned_jz.as_deref(), Some("基座"));
-
-    let next_prompt = engine.voice_bias_prompt(sid, 1_700_000_025);
-    assert!(next_prompt.contains("基座"), "next_prompt={next_prompt}");
-    assert!(next_prompt.contains("Fn"), "next_prompt={next_prompt}");
-
-    // Phonetic repair detection for passive keyboard Backspace+retype learning.
-    assert!(is_phonetic_repair_of_voice("机作字体很清晰。", "基座"));
-    assert!(is_phonetic_repair_of_voice(
-        "北宋徽宗皇帝的受精体。",
-        "瘦金体"
-    ));
-    assert!(!is_phonetic_repair_of_voice("今天天气很好。", "基座"));
-
-    // Common 3-char discourse phrases must not crowd out rare lifetime personal entities,
-    // and `瘦金体` split across multiple Pinyin readings must aggregate & surface in both
-    // pre-speech line 1 AND lifetime `memory:` line 2 (even months later!).
-    assert!(!is_high_information_entity(&engine.lexicon, "你看看"));
-    assert!(!is_high_information_entity(&engine.lexicon, "是不是"));
-    for _ in 0..15 {
-        engine
-            .user_store
-            .record_commit("nikankan", "你看看", "", 1_700_000_030);
-        engine
-            .user_store
-            .record_commit("shibushi", "是不是", "", 1_700_000_030);
-    }
-    engine
-        .user_store
-        .record_commit("shoujinti", "瘦金体", "", 1_690_000_000);
-    engine
-        .user_store
-        .record_commit("shoujingti", "瘦金体", "", 1_690_000_000);
-    let far_future_prompt = engine.voice_bias_prompt(sid, 1_710_000_000);
-    assert!(
-        far_future_prompt.contains("memory:") && far_future_prompt.contains("瘦金体"),
-        "expected lifetime memory recall for 瘦金体 months later, got: {far_future_prompt}"
-    );
-    assert!(
-        !far_future_prompt.contains("你看看") && !far_future_prompt.contains("是不是"),
-        "discourse stopwords should not pollute prompt: {far_future_prompt}"
-    );
-
-    // Flight-recorder #752/#753/#754/#756: raw ASR OOV hallucinations (`cineapps`, `cannap`)
-    // must NOT self-pollute Pass 1 pre-speech bias or `memory:` (`user_habits`), whereas typing
-    // `Synapse ` in inline English mode immediately learns `Synapse` AND detects the post-voice
-    // English phonetic repair!
-    engine.record_voice_commit(sid, "cineapps还有什么需要去做的事情呢？", 1_710_000_010);
-    let bias_after_asr = engine.voice_bias_prompt(sid, 1_710_000_012);
-    let non_history_lines: String = bias_after_asr
-        .lines()
-        .filter(|l| !l.starts_with("history:"))
-        .collect::<Vec<_>>()
-        .join("\n");
-    assert!(
-        !non_history_lines.contains("cineapps"),
-        "unverified ASR OOV hallucination must not pollute Pass 1 or personal memory: \
-         {non_history_lines}"
-    );
-    assert!(is_phonetic_repair_of_voice(
-        "cineapps还有什么需要去做的事情呢？",
-        "Synapse"
-    ));
-    assert!(is_phonetic_repair_of_voice("在Ligang的下面", "ligand"));
-    assert!(is_phonetic_repair_of_voice(
-        "另外，Phlour应用还没有注册到Cilera里面。",
-        "Fluor"
-    ));
-    assert!(is_phonetic_repair_of_voice(
-        "另外，Phlour应用还没有注册到Cilera里面。",
-        "Cilia"
-    ));
-    // Acronym, split-token, and compound-word phonetic repair capture (Stage 1B):
-    assert!(is_phonetic_repair_of_voice("写到IFC里面去。", "RFC"));
-    assert!(is_phonetic_repair_of_voice("写个FC文档。", "RFC"));
-    assert!(is_phonetic_repair_of_voice(
-        "网上没有一个ISDN的数据库吗？",
-        "ISBN"
-    ));
-    assert!(is_phonetic_repair_of_voice(
-        "我现在自己的C NAPS怎么样？",
-        "Synapse"
-    ));
-    assert!(is_phonetic_repair_of_voice(
-        "然后在TestFly里面设置。",
-        "TestFlight"
-    ));
-    // Unverified ALLCAPS/CamelCase ASR commits must NEVER self-poison Pass 1 or `user_habits`:
-    engine.record_voice_commit(sid, "写到IFC里面然后在TestFly验证ISDN。", 1_710_000_015);
-    let after_raw_voice = engine.voice_bias_prompt(sid, 1_710_000_016);
-    let after_raw_non_history: String = after_raw_voice
-        .lines()
-        .filter(|l| !l.starts_with("history:"))
-        .collect::<Vec<_>>()
-        .join("\n");
-    assert!(
-        !after_raw_non_history.contains("IFC")
-            && !after_raw_non_history.contains("TestFly")
-            && !after_raw_non_history.contains("ISDN"),
-        "unverified ASR acronyms/CamelCase must not self-poison user_habits: \
-         {after_raw_non_history}"
-    );
-    // L2 Scene Memory isolation: Chrome `文体` preference must not overtake Ghostty's 20x
-    // `问题`.
-    for _ in 0..20 {
-        engine
-            .user_store
-            .record_commit("wenti", "问题", "com.mitchellh.ghostty", 1_710_000_018);
-    }
-    engine
-        .user_store
-        .record_negative_feedback("wenti", "问题", "文体");
-    let ghostty_wenti =
-        engine
-            .user_store
-            .score_boost("wenti", "问题", "com.mitchellh.ghostty", 1_710_000_019);
-    let ghostty_wenti_alt =
-        engine
-            .user_store
-            .score_boost("wenti", "文体", "com.mitchellh.ghostty", 1_710_000_019);
-    assert!(
-        ghostty_wenti > ghostty_wenti_alt,
-        "Ghostty L2 scene affinity for 问题 ({ghostty_wenti}) must beat cross-app override 文体 \
-         ({ghostty_wenti_alt})"
-    );
-    engine.inline_english_mode = true;
-    for &b in b"Synapse " {
-        let _ = engine.process_key(sid, key(b, 0), 1_710_000_020);
-    }
-    let after_en_type = engine.voice_bias_prompt(sid, 1_710_000_025);
-    assert!(
-        after_en_type.contains("Synapse"),
-        "typed inline English entity `Synapse` must enter voice memory immediately: \
-         {after_en_type}"
-    );
-}
-
-#[test]
 fn test_should_apply_2d_touch_neighbor_hints_and_trim_on_memory_warning() {
     let mut engine = ChimeEngine::new(ChimeConfig::default());
     engine
@@ -962,7 +750,7 @@ fn incomplete_syllable_tail_detects_mid_syllable_without_blocking_typos() {
 }
 
 #[test]
-fn test_live_context_entity_bus_privacy_stage1_and_voice_recall() {
+fn test_live_context_entity_bus_privacy_stage1() {
     let mut engine = ChimeEngine::default();
     let sid = engine.create_session("com.mitchellh.ghostty");
 
@@ -1011,14 +799,6 @@ fn test_live_context_entity_bus_privacy_stage1_and_voice_recall() {
         "expected 陈晓岚 at #1 on Stage-1 from live screen context"
     );
 
-    // 4. Voice bias prompt automatically receives the same live entities in Line 1 & memory:.
-    let prompt = engine.voice_bias_prompt(sid, 1_700_000_005);
-    assert!(prompt.contains("BidirEditTagger"), "prompt={prompt}");
-    assert!(prompt.contains("Clade"), "prompt={prompt}");
-    assert!(prompt.contains("陈晓岚"), "prompt={prompt}");
-    assert!(prompt.contains("memory:"), "prompt={prompt}");
-
-    // 5. Clear live context wipes RAM bus cleanly.
     engine.clear_live_context();
     assert_eq!(engine.active_live_entities(), Vec::<String>::new());
 }
@@ -1146,30 +926,6 @@ fn test_block_sliding_discourse_history_preserves_kv_prefix_and_app_isolation() 
         cur.starts_with("第") || cur.starts_with("这是一段"),
         "compaction must align on a clean turn newline boundary, got: {cur}"
     );
-
-    // 2. Per-app isolation & unified cross-modal (keyboard + voice) `history:` emission.
-    let mut engine = ChimeEngine::new(ChimeConfig::default());
-    let sid_a = engine.create_session("com.apple.Terminal");
-    let sid_b = engine.create_session("com.apple.Notes");
-    engine.record_voice_commit(sid_a, "先把代码跑一下。", 1_710_000_000);
-    engine.record_app_discourse_history("com.apple.Terminal", "cargo test --lib\n");
-
-    let prompt_a = engine.voice_bias_prompt(sid_a, 1_710_000_005);
-    let hist_a = prompt_a
-        .lines()
-        .find(|l| l.starts_with("history:"))
-        .unwrap_or("");
-    assert!(
-        hist_a.contains("先把代码跑一下。") && hist_a.contains("cargo test --lib"),
-        "Terminal history must unify voice and keyboard turns: {hist_a}"
-    );
-
-    let prompt_b = engine.voice_bias_prompt(sid_b, 1_710_000_005);
-    assert!(
-        !prompt_b.contains("先把代码跑一下") && !prompt_b.contains("cargo test"),
-        "Notes session must NOT leak Terminal discourse history: {prompt_b}"
-    );
-}
 
 #[test]
 fn rfc64_p4_effective_left_supplements_short_ax_and_tracks_right_context() {

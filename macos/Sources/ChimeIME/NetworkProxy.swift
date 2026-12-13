@@ -2,7 +2,7 @@ import CFNetwork
 import Foundation
 
 /// Thread-safe proxy parser & `URLSessionConfiguration` applicator shared across update checks,
-/// `.imepack` cartridge downloads, voice model downloads, and rewrite model downloads (GitHub #42).
+/// and `.imepack` cartridge downloads.
 ///
 /// Empty string inherits macOS system proxy settings automatically. Supported formats:
 /// - `http://127.0.0.1:7890` / `https://127.0.0.1:7890`

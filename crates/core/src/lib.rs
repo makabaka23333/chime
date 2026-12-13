@@ -15,7 +15,7 @@ pub mod punctuation;
 mod route_a;
 pub mod sanitize;
 pub mod tuning;
-mod voice_bridge;
+mod entity_intel;
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -37,19 +37,16 @@ pub use chime_lexicon::{UserSyncImportReport, UserSyncSnapshot};
 #[cfg(feature = "neural-mlx")]
 use chime_neural::{AsyncRerankHandle, LoraMountSpec, Tier2Config};
 #[cfg(feature = "neural-mlx")]
-pub use chime_neural::{
-    AsyncWakeCallback, VoiceLmRescueClient, VoiceLmRescueRequest, VoiceLmRescueResult,
-};
+pub use chime_neural::AsyncWakeCallback;
 use chime_phonetics::{ShuangpinScheme, char_tone_mask_for_syllable, format_segmented_preedit};
 pub use chime_phonetics::{TouchKeyAlt, TouchKeyHint};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::voice_bridge::find_phonetic_repair_span;
 pub use crate::{
     config::{
         CandidateLayout, CandidateTheme, ChimeConfig, ConfigError, EnglishToggleKey,
-        ShiftCommitMode, VoiceConfig,
+        ShiftCommitMode,
     },
     key::{KeyEvent, VirtualKey},
     metrics::{RuntimeCounters, RuntimeCountersSnapshot},
@@ -269,11 +266,6 @@ struct InputSession {
     pending_route_a_gen: Option<u64>,
     #[cfg(feature = "neural-mlx")]
     pending_tier2_gen: Option<u64>,
-    /// Most recent finalized voice dictation commit `(text, epoch_secs)` for passive keyboard
-    /// retype correction learning and unified rolling context.
-    last_voice_commit: Option<(String, u64)>,
-    /// Row ID of the most recent `voice_debug_log` entry for linking cross-modal repairs.
-    last_voice_log_id: i64,
 }
 
 impl InputSession {
@@ -316,8 +308,6 @@ impl InputSession {
             pending_route_a_gen: None,
             #[cfg(feature = "neural-mlx")]
             pending_tier2_gen: None,
-            last_voice_commit: None,
-            last_voice_log_id: 0,
         }
     }
 
@@ -380,7 +370,7 @@ impl InputSession {
 }
 
 /// RAM-only live screen/window/clipboard or explicit-correction entity shared across Keyboard
-/// (Stage-1 + Route A) and Voice (`PhoneticRAG` + Pass 1).
+/// (Stage-1 + Route A).
 #[derive(Debug, Clone)]
 struct LiveContextEntity {
     surface: String,
@@ -468,14 +458,14 @@ pub struct ChimeEngine {
     /// 30-min TTL, zero disk persistence).
     recent_entities: VecDeque<(String, Instant)>,
     /// RAM-only live screen/window/clipboard context entities shared across Keyboard (Stage-1 +
-    /// Route A) and Voice (`PhoneticRAG` + Pass 1). Strictly 10-min TTL, max 64 entries, sanitized
+    /// Route A). Strictly 10-min TTL, max 64 entries, sanitized
     /// against secrets/PII, zero disk writes.
     live_context_entities: VecDeque<LiveContextEntity>,
     /// RAM-only per-app verified rolling committed context `(app_bundle_id -> (tail_text,
     /// last_commit_at))` (20-min TTL, block-sliding 1,200-char cap) used as fallback whenever
     /// macOS AX returns empty `left_context` (terminals, Electron, canvas apps).
     app_rolling_context: HashMap<String, (String, Instant)>,
-    /// RAM-only per-app unified cross-modal (keyboard + voice) block-sliding discourse history
+    /// RAM-only per-app block-sliding discourse history
     /// `(app_bundle_id -> (history_text, last_commit_at))` (20-min TTL, append-only up to 1,200
     /// chars then compacted to ~600 chars on a `\n` turn boundary for GPU KV Prefix Cache reuse).
     /// Consumed exclusively by Pass 2 `[HISTORY]` (`v13+`); NEVER fed into Pass 1 acoustics.
@@ -1153,7 +1143,7 @@ impl ChimeEngine {
 
     /// Ingests sanitized, RAM-only entities from live macOS screen context (active window title,
     /// focused document text, or newly updated non-secret clipboard snippet) into the shared
-    /// cross-modal entity bus feeding BOTH Keyboard (Stage-1 + Route A) and Voice (`PhoneticRAG`).
+    /// entity bus feeding the keyboard (Stage-1 + Route A).
     /// Automatically scopes passive captures to the currently active session's app bundle ID so
     /// stale prose from one app never hijacks Pass 1 acoustics in another app.
     pub fn ingest_live_context_text(&mut self, raw_text: &str) -> usize {
@@ -1174,7 +1164,7 @@ impl ChimeEngine {
         if trimmed.is_empty() || sanitize::is_sensitive_or_secret_text(trimmed) {
             return 0;
         }
-        let extracted = voice_bridge::extract_surrounding_entities(&self.lexicon, trimmed, 20);
+        let extracted = entity_intel::extract_surrounding_entities(&self.lexicon, trimmed, 20);
         let mut count = 0usize;
         for surface in extracted {
             if self.promote_live_entity_scoped(&surface, app_bundle_id, false) {
@@ -1240,7 +1230,7 @@ impl ChimeEngine {
         // Passive screen/AX captures must pass strict information-theoretic entropy gating so
         // everyday conversational phrases never poison the cross-modal entity bus.
         if !is_explicit_correction
-            && !voice_bridge::is_high_information_entity(&self.lexicon, trimmed)
+            && !entity_intel::is_high_information_entity(&self.lexicon, trimmed)
         {
             return false;
         }
@@ -3027,25 +3017,13 @@ impl ChimeEngine {
         };
         let high_info_entity = !is_ephemeral_dt
             && (top_rejected_pair.is_some() || auto_commit_override.is_some())
-            && voice_bridge::is_high_information_entity(&self.lexicon, &final_text);
+            && entity_intel::is_high_information_entity(&self.lexicon, &final_text);
 
         let now_ms = now_epoch_secs.saturating_mul(1000);
-        let last_voice_log_id = self.sessions[idx].last_voice_log_id;
-        let voice_repair_span = if let Some((voice_text, voice_ts)) =
-            self.sessions[idx].last_voice_commit.as_ref()
-            && now_epoch_secs.saturating_sub(*voice_ts) <= 60
-        {
-            find_phonetic_repair_span(voice_text, &final_text)
-        } else {
-            None
-        };
-        let voice_repair_wrong_reading = voice_repair_span
-            .as_deref()
-            .and_then(voice_bridge::derive_entity_reading);
         let prev_word = self.sessions[idx].last_committed_word.clone();
         let left_ctx_snapshot = self.sessions[idx].left_context.clone();
         let record_training = self.config.record_training_samples;
-        let record_timeline = record_training || self.config.voice.debug_mode;
+        let record_timeline = record_training;
 
         // Batch all per-commit SQLite WAL writes into a single atomic transaction (`clade:RFC-64`
         // M4.5).
@@ -3059,23 +3037,8 @@ impl ChimeEngine {
                 store.record_commit(learn_key, &final_text, &app_id, now_epoch_secs);
             }
 
-            if let Some(ref wrong_span) = voice_repair_span {
-                if let Some(ref wrong_reading) = voice_repair_wrong_reading {
-                    store.demote_or_purge_misrecognition(wrong_reading, wrong_span);
-                }
-                store.record_commit(learn_key, &final_text, &app_id, now_epoch_secs);
-                store.record_commit(learn_key, &final_text, &app_id, now_epoch_secs);
-                store.record_timeline_event(
-                    now_ms,
-                    "keyboard_repair",
-                    &app_id,
-                    &final_text,
-                    wrong_span,
-                    &final_text,
-                    last_voice_log_id,
-                );
-            } else if record_timeline {
-                store.record_timeline_event(now_ms, "keyboard", &app_id, &final_text, "", "", 0);
+            if record_timeline {
+                store.record_timeline_event(now_ms, "keyboard", &app_id, &final_text, "", "");
             }
 
             if !prev_word.is_empty() {
@@ -3095,7 +3058,7 @@ impl ChimeEngine {
             }
         });
 
-        if high_info_entity || voice_repair_span.is_some() {
+        if high_info_entity {
             let _ = self.promote_live_entity(&final_text);
         }
         self.sessions[idx]
@@ -3593,17 +3556,17 @@ impl ChimeEngine {
 
     /// Learns high-information technical/proper English words typed in inline English mode
     /// (`Synapse`, `Capsid`, `Fluor`, `Cilia`, `ligand`, `Kubernetes`, `Chronos`) into persistent
-    /// `user_store` and RAM-only `live_context_entities`, and detects post-voice English phonetic
+    /// `user_store` and RAM-only `live_context_entities`.
     /// repairs (`cineapps`/`Cinaps` -> `Synapse`, `Phlour`/`Flare` -> `Fluor`) within 60 seconds.
     fn learn_inline_english_word(&mut self, idx: usize, typed_word: &str, now_epoch_secs: u64) {
         let trimmed = typed_word.trim();
         if !(3..=24).contains(&trimmed.len()) || !trimmed.bytes().all(|b| b.is_ascii_alphabetic()) {
             return;
         }
-        if !voice_bridge::is_high_information_entity(&self.lexicon, trimmed) {
+        if !entity_intel::is_high_information_entity(&self.lexicon, trimmed) {
             return;
         }
-        let Some(reading) = voice_bridge::derive_entity_reading(trimmed) else {
+        let Some(reading) = entity_intel::derive_entity_reading(trimmed) else {
             return;
         };
         let app_id = self.sessions[idx].app_bundle_id.clone();
@@ -3611,32 +3574,7 @@ impl ChimeEngine {
             .record_commit(&reading, trimmed, &app_id, now_epoch_secs);
         let _ = self.promote_live_entity(trimmed);
 
-        if let Some((voice_text, voice_ts)) = self.sessions[idx].last_voice_commit.clone()
-            && now_epoch_secs.saturating_sub(voice_ts) <= 60
-            && let Some(wrong_span) = find_phonetic_repair_span(&voice_text, trimmed)
-        {
-            if let Some(wrong_reading) = voice_bridge::derive_entity_reading(&wrong_span) {
-                self.user_store
-                    .demote_or_purge_misrecognition(&wrong_reading, &wrong_span);
-            }
-            self.user_store
-                .record_commit(&reading, trimmed, &app_id, now_epoch_secs);
-            self.user_store
-                .record_commit(&reading, trimmed, &app_id, now_epoch_secs);
-            self.user_store
-                .record_negative_feedback(&reading, &wrong_span, trimmed);
-            let now_ms = now_epoch_secs.saturating_mul(1000);
-            let last_voice_log_id = self.sessions[idx].last_voice_log_id;
-            self.user_store.record_timeline_event(
-                now_ms,
-                "keyboard_repair",
-                &app_id,
-                trimmed,
-                &wrong_span,
-                trimmed,
-                last_voice_log_id,
-            );
-        }
+
     }
 
     fn try_autocorrect_inline_english(

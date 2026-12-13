@@ -216,7 +216,6 @@ fn e2e_keyboard_functional_contracts() {
         type_and_wait_top1(&mut engine, dev_sid, "jiezhucopilotbuquanyangbandaima"),
         "借助 Copilot 补全样板代码"
     );
-    // Live screen/clipboard entity bus feeds BOTH Route-A sentence decoding AND Voice PhoneticRAG!
     let ingested = engine.ingest_live_context_text("BidirEditTagger.rs — Clade 陈晓岚");
     assert!(ingested >= 3);
     assert_eq!(
@@ -227,8 +226,6 @@ fn e2e_keyboard_functional_contracts() {
         type_and_wait_top1(&mut engine, dev_sid, "geichenxiaolanfaxiaoxi"),
         "给陈晓岚发消息"
     );
-    let voice_prompt = engine.voice_bias_prompt(dev_sid, 1_700_000_010);
-    assert!(voice_prompt.contains("BidirEditTagger") && voice_prompt.contains("陈晓岚"));
     engine.clear_live_context();
 
     // 3c. PM-24 Bar Exactness Contract: untyped `MatchKind::Completion` must NEVER appear in the

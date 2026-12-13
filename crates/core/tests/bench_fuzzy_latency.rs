@@ -159,26 +159,8 @@ fn bench_2_fuzzy_vs_8_fuzzy_latency() {
             worst_full.0,
         );
     }
-
-    // 3) Verify real lexicon + BI-12L voice homophone rescue (`受精体 -> 瘦金体`, `一体字 ->
     //    异体字`)
     std::thread::sleep(std::time::Duration::from_millis(120));
-    let mut vcfg = ChimeConfig::default();
-    vcfg.voice.output_style = "written_polish".to_string();
-    engine.update_config(vcfg).unwrap();
-    for raw in [
-        "这是北宋徽宗皇帝的那个受精体。",
-        "古籍文献里的一体字会自动触发字体回退。",
-        "我非常喜欢那个架构设计，没有任何问题。",
-    ] {
-        let t0 = Instant::now();
-        let out = engine.polish_voice_transcript(sid, raw);
-        println!(
-            "VOICE_HOMOPHONE ({:.1}ms): '{}' -> '{}'",
-            t0.elapsed().as_secs_f64() * 1000.0,
-            raw,
-            out
-        );
     }
 }
 

@@ -45,9 +45,6 @@ final class ReleaseContractTests: XCTestCase {
         cfg.page_size = 7
         cfg.network_proxy = "http://127.0.0.1:7890"
         cfg.date_time_shortcuts = false
-        cfg.voice.allow_clipboard_fallback = true
-        cfg.voice.auto_unload_idle = true
-        cfg.voice.idle_unload_minutes = 15
         let encodedCfg = try JSONEncoder().encode(cfg)
         let encodedStr = try XCTUnwrap(String(data: encodedCfg, encoding: .utf8))
         let setOk = encodedStr.withCString { chime_set_config_json(engine, $0) }
@@ -64,9 +61,6 @@ final class ReleaseContractTests: XCTestCase {
         XCTAssertEqual(cfg2.page_size, 7)
         XCTAssertEqual(cfg2.network_proxy, "http://127.0.0.1:7890")
         XCTAssertFalse(cfg2.date_time_shortcuts)
-        XCTAssertTrue(cfg2.voice.allow_clipboard_fallback)
-        XCTAssertTrue(cfg2.voice.auto_unload_idle)
-        XCTAssertEqual(cfg2.voice.idle_unload_minutes, 15)
 
         // 3. Engine status JSON decodes cleanly into ChimeStatusDTO
         let statusPtr = try XCTUnwrap(chime_get_status_json(engine))
@@ -112,7 +106,6 @@ final class ReleaseContractTests: XCTestCase {
             chime_ingest_live_context_text(engine, $0)
         }
         XCTAssertGreaterThanOrEqual(ingestedCount, 3)
-        let biasPtr = try XCTUnwrap("".withCString { chime_voice_bias_prompt(engine, sid, $0) })
         defer { chime_string_free(biasPtr) }
         let biasPrompt = String(cString: biasPtr)
         XCTAssertTrue(biasPrompt.contains("BidirEditTagger"), "biasPrompt=\(biasPrompt)")

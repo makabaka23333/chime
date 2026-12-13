@@ -93,17 +93,6 @@ public final class ChimeInputController: IMKInputController {
         autoCorrectItem.target = self
         menu.addItem(autoCorrectItem)
 
-        let lastVoice = MainActor.assumeIsolated { ChimeVoiceController.shared.lastCompletedTranscript }
-        if !lastVoice.isEmpty {
-            let copyVoiceItem = NSMenuItem(
-                title: "复制上次语音转写（\(lastVoice.count) 字）",
-                action: #selector(copyLastVoiceTranscript(_:)),
-                keyEquivalent: ""
-            )
-            copyVoiceItem.target = self
-            menu.addItem(copyVoiceItem)
-        }
-
         menu.addItem(NSMenuItem.separator())
 
         // InputMethodKit exposes this menu in other apps; ⌘, belongs to the host.
@@ -177,15 +166,6 @@ public final class ChimeInputController: IMKInputController {
         }
     }
 
-    @objc public func copyLastVoiceTranscript(_ sender: Any?) {
-        MainActor.assumeIsolated {
-            let text = ChimeVoiceController.shared.lastCompletedTranscript
-            guard !text.isEmpty else { return }
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(text, forType: .string)
-        }
-    }
-
     @objc public func toggleEnglishAutoCorrectMode(_ sender: Any?) {
         let key = ObjectIdentifier(self)
         MainActor.assumeIsolated {
@@ -239,29 +219,6 @@ public final class ChimeInputController: IMKInputController {
         let shiftDown = flags.contains(.shift)
         let hasCmdOrCtrl = !flags.isDisjoint(with: [.command, .control, .option])
         let secure = IsSecureEventInputEnabled()
-
-        // Hold-to-talk offline voice dictation observes modifier changes and owns keyboard events
-        // while actively recording/finishing, while keeping idle Command shortcuts zero-IPC.
-        let voiceConsumed: Bool = MainActor.assumeIsolated {
-            if type == .flagsChanged {
-                ChimeEngineBridge.shared.ensureSlot(controllerKey: key, client: unsafeClientObj)
-                ChimeVoiceController.shared.handleFlagsChanged(keyCode: keyCode, flags: flags)
-                return false
-            }
-            if ChimeVoiceController.shared.isActive {
-                return ChimeVoiceController.shared.interceptKeyDown(keyCode: keyCode, flags: flags)
-            }
-            if type == .keyDown && RewritePreviewPanel.shared.isVisible {
-                return RewritePreviewPanel.shared.handleKeyDown(
-                    keyCode: keyCode,
-                    chars: input.charactersIgnoringModifiers
-                )
-            }
-            return false
-        }
-        if voiceConsumed {
-            return true
-        }
 
         // Fast-path Command shortcuts (`Cmd+W`, `Cmd+Q`, etc.) straight back to the host app
         // with zero client IPC when idle so Qt/Telegram and Electron never lose shortcuts.

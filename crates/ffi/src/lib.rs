@@ -1,9 +1,6 @@
 //! Narrow C-ABI hourglass waist bridging `chime-core` to Swift 6 (`@MainActor` `AppKit`/IMK
 //! on `macOS` and pure `UIKit` keyboard extension on `iOS`).
 
-#[cfg(feature = "voice-mlx")]
-mod voice;
-
 use std::{
     ffi::{CStr, CString, c_char, c_void},
     panic::{AssertUnwindSafe, catch_unwind},
@@ -17,8 +14,6 @@ use chime_core::{
     TouchKeyHint,
 };
 use serde::Deserialize;
-#[cfg(feature = "voice-mlx")]
-pub use voice::*;
 
 /// Opaque handle owned by Swift's `@MainActor final class ChimeEngineBridge`.
 #[derive(Debug)]
@@ -687,7 +682,6 @@ pub unsafe extern "C" fn chime_poll_async_rerank(
 
 /// Returns a JSON snapshot of runtime diagnostic counters (`freeze_window_triggered`,
 /// `commit_stage1_under_80ms_rule`, `tier2_changed_top1`, `tier2_displayed`, etc.) for
-/// flight-recorder diagnostics (`clade:RFC-64` M0.7).
 ///
 /// # Safety
 ///
@@ -923,7 +917,7 @@ pub unsafe extern "C" fn chime_clear_user_habits(engine: *mut ChimeEngineHandle)
 }
 
 /// Exports a privacy-safe `.chimesync` JSON snapshot of personal habits, bigrams, app affinities,
-/// and negative overrides (excluding raw logs and voice recordings).
+/// and negative overrides (excluding raw logs).
 ///
 /// # Safety
 ///
@@ -1037,7 +1031,7 @@ pub unsafe extern "C" fn chime_get_status_json(engine: *mut ChimeEngineHandle) -
 }
 
 /// Ingests sanitized, RAM-only live screen/window/clipboard text into the shared cross-modal
-/// entity bus feeding BOTH Keyboard (Stage-1 + Route A) and Voice (`PhoneticRAG` + Pass 1).
+/// entity bus feeding the keyboard (Stage-1 + Route A).
 ///
 /// # Safety
 ///
@@ -1078,131 +1072,27 @@ pub unsafe extern "C" fn chime_clear_live_context(engine: *mut ChimeEngineHandle
 /// # Safety
 ///
 /// `engine` must be valid; `surrounding_text` may be null or a valid NUL-terminated UTF-8 string.
-/// Returned string must be freed via [`chime_string_free`].
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn chime_voice_bias_prompt(
-    engine: *mut ChimeEngineHandle,
-    session_id: u64,
-    surrounding_text: *const c_char,
-) -> *mut c_char {
-    // SAFETY: Caller contract.
-    unsafe {
-        with_engine_ref(engine, std::ptr::null_mut(), |eng| {
-            let surrounding = if surrounding_text.is_null() {
-                std::borrow::Cow::Borrowed("")
-            } else {
-                CStr::from_ptr(surrounding_text).to_string_lossy()
-            };
-            let prompt =
-                eng.voice_bias_prompt_with_context(session_id, &surrounding, current_epoch_secs());
-            to_c_string(&prompt)
-        })
-    }
-}
 
-/// Applies user custom fillers and optional `BI-12L` contextual polishing to a finalized voice
 /// transcript. When `native_written` is true, legacy hardcoded filler-pruning rules are bypassed.
 ///
 /// # Safety
 ///
 /// `engine` must be valid; `transcript` must be a valid NUL-terminated UTF-8 string. Returned
-/// string must be freed via [`chime_string_free`].
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn chime_voice_polish_transcript(
-    engine: *mut ChimeEngineHandle,
-    session_id: u64,
-    transcript: *const c_char,
-    native_written: bool,
-) -> *mut c_char {
-    if transcript.is_null() {
-        return std::ptr::null_mut();
-    }
-    // SAFETY: Caller contract.
-    unsafe {
-        with_engine_mut(engine, std::ptr::null_mut(), |eng| {
-            let text = CStr::from_ptr(transcript).to_string_lossy();
-            let polished = eng.polish_voice_transcript_ex(session_id, &text, native_written);
-            to_c_string(&polished)
-        })
-    }
-}
 
-/// Records a finalized voice commit into the session's rolling context and short-window keyboard
 /// correction tracker.
 ///
 /// # Safety
 ///
-/// `engine` must be valid; `committed` must be a valid NUL-terminated UTF-8 string.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn chime_voice_record_commit(
-    engine: *mut ChimeEngineHandle,
-    session_id: u64,
-    committed: *const c_char,
-) {
-    if committed.is_null() {
-        return;
-    }
-    // SAFETY: Caller contract.
-    unsafe {
-        with_engine_mut(engine, (), |eng| {
-            let text = CStr::from_ptr(committed).to_string_lossy();
-            eng.record_voice_commit(session_id, &text, current_epoch_secs());
-        });
-    }
-}
 
-/// Records an explicit voice repair (`[REPLACE]` or Selection-as-Replace), diff-extracting the
 /// corrected entity directly into personal context-biasing memory.
 ///
 /// # Safety
 ///
-/// `engine` must be valid; `old_text` and `new_text` must be valid NUL-terminated UTF-8 strings.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn chime_voice_record_correction(
-    engine: *mut ChimeEngineHandle,
-    session_id: u64,
-    old_text: *const c_char,
-    new_text: *const c_char,
-) {
-    if old_text.is_null() || new_text.is_null() {
-        return;
-    }
-    // SAFETY: Caller contract.
-    unsafe {
-        with_engine_mut(engine, (), |eng| {
-            let old_s = CStr::from_ptr(old_text).to_string_lossy();
-            let new_s = CStr::from_ptr(new_text).to_string_lossy();
-            let _ = eng.record_voice_correction(session_id, &old_s, &new_s, current_epoch_secs());
-        });
-    }
-}
 
-/// Records a structured voice flight-recorder debug event (`voice_debug_log` + `input_timeline`)
 /// in local `SQLite` (`user_store.db`).
 ///
 /// # Safety
 ///
-/// `engine` must be valid; `payload_json` must be a valid NUL-terminated UTF-8 JSON string.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn chime_voice_record_debug_event(
-    engine: *mut ChimeEngineHandle,
-    session_id: u64,
-    payload_json: *const c_char,
-) {
-    if payload_json.is_null() {
-        return;
-    }
-    // SAFETY: Caller contract.
-    unsafe {
-        with_engine_mut(engine, (), |eng| {
-            let json_s = CStr::from_ptr(payload_json).to_string_lossy();
-            let now_ms = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
-            eng.record_voice_debug_event_json(session_id, &json_s, now_ms);
-        });
-    }
-}
 
 /// Returns a 26-bit lowercase ASCII bitmask (`bit 0 = 'a' .. bit 25 = 'z'`) of keys that can
 /// validly continue `session_id`'s trailing syllable (`DES-370 §1.1`).
@@ -1223,74 +1113,14 @@ pub unsafe extern "C" fn chime_engine_valid_next_pinyin_keys(
     eng.inner.valid_next_pinyin_keys(session_id)
 }
 
-/// Runs the isolated offline MLX selection-rewrite worker (`Chime --rewrite-worker`, `DES-370
-/// §2.1`) in default resident mode (`idle_timeout_secs = 0`).
-#[unsafe(no_mangle)]
-pub extern "C" fn chime_rewrite_worker_main() -> i32 {
-    chime_rewrite_worker_main_with_timeout(0)
-}
 
-/// Runs the isolated offline MLX selection-rewrite worker (`Chime --rewrite-worker`) with a
 /// configurable idle auto-exit timeout (`0` = stay resident forever; `> 0` = exit cleanly after
-/// that many seconds of inactivity; `clade:DES-409`).
-#[unsafe(no_mangle)]
-pub extern "C" fn chime_rewrite_worker_main_with_timeout(idle_timeout_secs: u64) -> i32 {
-    #[cfg(feature = "rewrite-mlx")]
-    {
-        chime_rewrite::run_worker_main_with_idle_timeout(idle_timeout_secs)
-    }
-    #[cfg(not(feature = "rewrite-mlx"))]
-    {
-        let _ = idle_timeout_secs;
-        1
-    }
-}
 
-/// Classifies whether `(selected_text, spoken_utterance)` should route to offline voice rewrite
 /// (`1`) or classic Selection-as-Replace (`0`) (`DES-370 §2.2`).
 ///
 /// # Safety
 ///
-/// `selected_text` and `spoken_utterance` must be null or valid NUL-terminated UTF-8 strings.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn chime_classify_selection_intent(
-    selected_text: *const c_char,
-    spoken_utterance: *const c_char,
-    explicit_rewrite: bool,
-) -> i32 {
-    #[cfg(feature = "rewrite-mlx")]
-    {
-        if selected_text.is_null() || spoken_utterance.is_null() {
-            return i32::from(explicit_rewrite);
-        }
-        // SAFETY: Caller guarantees valid NUL-terminated UTF-8 strings when non-null.
-        let sel = unsafe { CStr::from_ptr(selected_text) }.to_string_lossy();
-        // SAFETY: Caller guarantees valid NUL-terminated UTF-8 strings when non-null.
-        let utt = unsafe { CStr::from_ptr(spoken_utterance) }.to_string_lossy();
-        if explicit_rewrite {
-            return 1;
-        }
-        if sel.trim().is_empty() || utt.trim().is_empty() {
-            return 0;
-        }
-        // Prefer the shared resident `Qwen3-1.7B` 1-token Selection Intent Gate (`~25 ms`) over
-        // `rewrite-worker.sock`; fall back only when no rewrite worker is running.
-        if let Some(is_cmd) = chime_rewrite::try_remote_selection_intent_gate(&sel, &utt) {
-            return i32::from(is_cmd);
-        }
-        match chime_rewrite::classify_selection_intent(&sel, &utt, false) {
-            chime_rewrite::SelectionIntent::Rewrite { .. } => 1,
-            chime_rewrite::SelectionIntent::DirectReplace => 0,
-        }
-    }
-    #[cfg(not(feature = "rewrite-mlx"))]
-    {
-        let _ = (selected_text, spoken_utterance);
-        i32::from(explicit_rewrite)
-    }
-}
 
-/// Applies Chime's canonical Rust offline voice transcript polishing pipeline (`postprocess` +
 /// `deliver_hygiene` + CJK/Latin spacing) so macOS and iOS share one single source of truth with
 /// zero duplicated regex logic.
 ///
@@ -1298,43 +1128,6 @@ pub unsafe extern "C" fn chime_classify_selection_intent(
 ///
 /// # Safety
 ///
-/// `raw_text` and `output_style` must be null or valid NUL-terminated UTF-8 strings.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn chime_voice_polish_text(
-    raw_text: *const c_char,
-    output_style: *const c_char,
-    pangu_spacing: bool,
-) -> *mut c_char {
-    if raw_text.is_null() {
-        return to_c_string("");
-    }
-    // SAFETY: Caller guarantees valid NUL-terminated UTF-8 string when non-null.
-    let raw = unsafe { CStr::from_ptr(raw_text) }.to_string_lossy();
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return to_c_string("");
-    }
-    let style_str = if output_style.is_null() {
-        "light_clean".to_string()
-    } else {
-        // SAFETY: Caller guarantees valid NUL-terminated UTF-8 string when non-null.
-        unsafe { CStr::from_ptr(output_style) }
-            .to_string_lossy()
-            .into_owned()
-    };
-
-    #[cfg(feature = "voice-mlx")]
-    {
-        let style = chime_voice::VoiceOutputStyle::from_config_str(&style_str);
-        let final_text = chime_voice::polish_voice_transcript(trimmed, style, pangu_spacing);
-        to_c_string(&final_text)
-    }
-    #[cfg(not(feature = "voice-mlx"))]
-    {
-        let _ = (style_str, pangu_spacing);
-        to_c_string(trimmed)
-    }
-}
 
 /// Frees a C string returned by any `chime_*` FFI function.
 ///

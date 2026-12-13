@@ -5,8 +5,6 @@ Layers:
   L0: Static & Cross-Platform Contracts (`make lint`, Rust unit tests, iOS feature checks, `make swift-test`)
   L1: Real-Bundle Keyboard E2E (single-char exhaustiveness, ue<->ve, Shuangpin, legacy migration,
       human-cadence CPU/latency hard gate, and Blind Holdout-1010 Top-1 >= 92.0%)
-  L2: Frozen Golden Voice Suite (anti-echo, streaming `live_preview=true`, 0.6B + Pro 1.7B,
-      zero consecutive punctuation, zero comma spam, latency redlines)
   L3: Cold-Install, Hot-Update Delta Preservation, Codesign & macOS 14.0 AIR Sandbox Gate
   L4: Optional Post-Publish Online PM-13 Manifest Verification (`--verify-online`)
 """
@@ -178,12 +176,8 @@ def main() -> int:
         return rc
     if args.mode == "full":
         rc, _ = run_step(
-            "[L0-3] iOS Feature Profile Matrix (Keyboard-only + Voice-MLX)",
-            [
-                "sh",
-                "-c",
-                "cargo check -p chime-ffi --no-default-features && cargo check -p chime-ffi --no-default-features --features voice-mlx",
-            ],
+            "[L0-3] Feature Profile Matrix (Keyboard-only)",
+            ["cargo", "check", "-p", "chime-ffi", "--no-default-features"],
             repo_root,
         )
         if rc != 0:
@@ -220,14 +214,6 @@ def main() -> int:
         rc = run_l1_holdout_accuracy_gate(repo_root, args.min_holdout_top1)
         if rc != 0:
             return rc
-
-    # L2: Frozen Golden Voice Suite (streaming + anti-echo + punct lattice + all packs in full mode)
-    voice_cmd = ["python3", "tools/local_regression_gate.py"]
-    if args.mode == "full":
-        voice_cmd.extend(["--require-golden", "--all-packs"])
-    rc, _ = run_step("[L2] Frozen Golden Voice Suite (Anti-Echo + Streaming + Punct Lattice)", voice_cmd, repo_root)
-    if rc != 0:
-        return rc
 
     # L3: Cold-Install, Hot-Update Delta Preservation, Codesign & macOS 14.0 AIR Sandbox
     rc, _ = run_step(

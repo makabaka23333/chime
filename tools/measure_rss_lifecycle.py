@@ -2,7 +2,6 @@
 """Measure Chime multi-process RSS lifecycle on macOS (clade:RFC-64 M4.6).
 
 Samples RSS (via `ps -axo pid,rss,args`) of the main `Chime` IMK host,
-`--voice-worker`, and `--rewrite-worker` processes over a configurable duration
 and emits peak, median, and final resident memory summaries (MiB) as JSON.
 
 Usage:
@@ -21,8 +20,6 @@ from typing import Dict, List
 
 
 def classify_process(args_line: str) -> str | None:
-    if "--voice-worker" in args_line and "Chime" in args_line:
-        return "voice_worker"
     if "--rewrite-worker" in args_line and "Chime" in args_line:
         return "rewrite_worker"
     if "/Chime.app/Contents/MacOS/Chime" in args_line or (
@@ -38,7 +35,6 @@ def sample_once() -> Dict[str, float]:
     )
     totals_kb: Dict[str, float] = {
         "chime_host": 0.0,
-        "voice_worker": 0.0,
         "rewrite_worker": 0.0,
     }
     for line in out.splitlines():
@@ -69,7 +65,6 @@ def summarize(series: List[float]) -> Dict[str, float]:
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Sample Chime host + voice/rewrite worker RSS lifecycle (MiB)."
     )
     parser.add_argument(
         "--duration",
@@ -98,7 +93,6 @@ def main() -> int:
         row = sample_once()
         row["t_sec"] = round(now, 2)
         row["total_mib"] = round(
-            row["chime_host"] + row["voice_worker"] + row["rewrite_worker"], 2
         )
         samples.append(row)
         if now >= args.duration:
@@ -112,7 +106,6 @@ def main() -> int:
         "sample_count": len(samples),
         "summary": {
             "chime_host": summarize([s["chime_host"] for s in samples]),
-            "voice_worker": summarize([s["voice_worker"] for s in samples]),
             "rewrite_worker": summarize([s["rewrite_worker"] for s in samples]),
             "total": summarize([s["total_mib"] for s in samples]),
         },

@@ -53,8 +53,6 @@ chime-lexicon = { version = "0.39.0", path = "crates/lexicon" }
 chime-neural = { version = "0.39.0", path = "crates/neural" }
 chime-decoder = { version = "0.39.0", path = "crates/decoder" }
 chime-core = { version = "0.39.0", path = "crates/core" }
-chime-voice = { version = "0.39.0", path = "crates/voice" }
-chime-rewrite = { version = "0.39.0", path = "crates/rewrite" }
 
 [profile.release]
 opt-level = 3

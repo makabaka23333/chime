@@ -9,7 +9,6 @@ pub mod pinyin_trie;
 pub mod routing;
 pub mod tier2;
 pub mod transformer;
-pub mod voice_rescue;
 pub mod worker;
 
 use std::{cell::RefCell, collections::HashMap, path::Path};
@@ -29,10 +28,9 @@ pub use crate::{
     routing::{LoraMountSpec, LoraRouting, SMART_PUNCT_LABELS},
     tier2::{HfBpeTokenizer, Tier2Config, Tier2Reranker},
     transformer::{ModelConfig, QuantizationConfig, TinyModelBuilder},
-    voice_rescue::{TokenSurprisal, VoiceLmRescueRequest, VoiceLmRescueResult, VoiceRescueEdit},
     worker::{
         AsyncRerankHandle, AsyncWakeCallback, GhostJob, GhostResult, RerankJob, RerankResult,
-        RouteADecodeRequest, RouteAResult, VoiceLmRescueClient,
+        RouteADecodeRequest, RouteAResult,
     },
 };
 use crate::{
@@ -1698,7 +1696,7 @@ impl SafetensorsReranker {
 
     /// Computes exact length-normalized per-character mean log-probability
     /// (`log P(text | left_context) / char_len`) for variable-length candidate comparisons (e.g.
-    /// perplexity-gated voice filler pruning). Returns `None` for empty or OOV candidates.
+    /// perplexity-gated typo pruning). Returns `None` for empty or OOV candidates.
     pub fn score_mean_char_logprob(
         &mut self,
         left_context: &str,

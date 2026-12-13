@@ -84,76 +84,6 @@ pub enum ShiftCommitMode {
     CommitKeepChinese,
 }
 
-/// Offline MLX hold-to-talk voice dictation settings (`[voice]` in `config.toml`).
-///
-/// Disabled by default (`enabled = false`) with zero bundled model weights; enabling guides the
-/// user to download the verified on-demand `Qwen3-ASR-0.6B` MLX pack, and disabling prompts to
-/// reclaim 100% of downloaded voice storage.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-#[allow(clippy::struct_excessive_bools)]
-pub struct VoiceConfig {
-    /// Master switch for hold-to-talk offline voice dictation (default `false`).
-    pub enabled: bool,
-    /// Modifier held to dictate (`right_option`, `left_option`, `any_option`, `right_command`,
-    /// `right_control`, `fn`).
-    pub hotkey: String,
-    /// Stream incremental live previews while speaking (default `true`, toggleable).
-    pub live_preview: bool,
-    /// Inject read-only personal entities and recent rolling context as ASR system prompt biasing.
-    pub context_biasing: bool,
-    /// Maximum single-utterance recording duration in seconds (`10..=1800`, default `600`).
-    pub max_record_secs: u64,
-    /// Post-processing output style (`"raw"`, `"light_clean"` default, `"written_polish"`).
-    pub output_style: String,
-    /// Optional user-defined spoken filler words/phrases (comma/newline separated) evaluated under
-    /// `written_polish` via resident `BI-12L` semantic scoring.
-    pub custom_fillers: String,
-    /// Local flight-recorder debug mode: persists per-utterance 16 kHz WAV audio + full Pass 1 /
-    /// RAG / Pass 2 traces in local SQLite (`user_store.db`) for offline scoring and fine-tuning.
-    pub debug_mode: bool,
-    /// Allow triggering voice dictation even when no editable text field is focused, copying the
-    /// final transcript to the system clipboard instead (opt-in, default `false`, GitHub #23).
-    pub allow_clipboard_fallback: bool,
-    /// Automatically exit idle `--voice-worker` and `--rewrite-worker` subprocesses after
-    /// `idle_unload_minutes` to reclaim Metal unified memory (default `false` = stay resident for
-    /// zero cold-start latency, `clade:DES-409`).
-    pub auto_unload_idle: bool,
-    /// Idle timeout in minutes before auto-unloading voice & rewrite workers when
-    /// `auto_unload_idle` is enabled (`1..=1440`, default `5`).
-    pub idle_unload_minutes: u64,
-}
-
-impl Default for VoiceConfig {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            hotkey: "right_option".to_string(),
-            live_preview: true,
-            context_biasing: true,
-            max_record_secs: 600,
-            output_style: "light_clean".to_string(),
-            custom_fillers: String::new(),
-            debug_mode: false,
-            allow_clipboard_fallback: false,
-            auto_unload_idle: false,
-            idle_unload_minutes: 5,
-        }
-    }
-}
-
-impl VoiceConfig {
-    /// Returns the effective worker idle exit timeout in seconds (`0` = stay resident forever).
-    #[must_use]
-    pub fn effective_idle_timeout_secs(&self) -> u64 {
-        if self.auto_unload_idle {
-            self.idle_unload_minutes.clamp(1, 1440) * 60
-        } else {
-            0
-        }
-    }
-}
-
 /// Root user configuration stored at `~/Library/Application Support/Chime/config.toml`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[allow(clippy::struct_excessive_bools)]
@@ -261,9 +191,6 @@ pub struct ChimeConfig {
     /// Enable asynchronous `SmartPunctHead` post-commit punctuation hints (`？/！/。/，`).
     #[serde(default = "default_true")]
     pub smart_punct_ghost: bool,
-    /// 100% offline MLX hold-to-talk voice dictation settings (disabled by default).
-    #[serde(default)]
-    pub voice: VoiceConfig,
 }
 
 const fn default_true() -> bool {
@@ -324,7 +251,6 @@ impl Default for ChimeConfig {
             tier2_alpha: 0.45,
             neural_ghost_tab: true,
             smart_punct_ghost: true,
-            voice: VoiceConfig::default(),
         }
     }
 }
@@ -342,10 +268,6 @@ impl ChimeConfig {
         cfg.network_proxy = cfg.network_proxy.trim().to_string();
         cfg.tier2_margin_threshold = cfg.tier2_margin_threshold.clamp(0.5, 10.0);
         cfg.tier2_alpha = cfg.tier2_alpha.clamp(0.0, 1.0);
-        cfg.voice.max_record_secs = cfg.voice.max_record_secs.clamp(10, 1800);
-        cfg.voice.idle_unload_minutes = cfg.voice.idle_unload_minutes.clamp(1, 1440);
-        cfg.voice.output_style = normalize_voice_output_style(&cfg.voice.output_style);
-        cfg.voice.custom_fillers = cfg.voice.custom_fillers.trim().to_string();
         Ok(cfg)
     }
 
@@ -380,21 +302,9 @@ impl ChimeConfig {
         clean.network_proxy = clean.network_proxy.trim().to_string();
         clean.tier2_margin_threshold = clean.tier2_margin_threshold.clamp(0.5, 10.0);
         clean.tier2_alpha = clean.tier2_alpha.clamp(0.0, 1.0);
-        clean.voice.max_record_secs = clean.voice.max_record_secs.clamp(10, 1800);
-        clean.voice.idle_unload_minutes = clean.voice.idle_unload_minutes.clamp(1, 1440);
-        clean.voice.output_style = normalize_voice_output_style(&clean.voice.output_style);
-        clean.voice.custom_fillers = clean.voice.custom_fillers.trim().to_string();
         let encoded = toml::to_string_pretty(&clean)?;
         std::fs::write(path, encoded)?;
         Ok(())
-    }
-}
-
-fn normalize_voice_output_style(raw: &str) -> String {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "raw" => "raw".to_string(),
-        "written_polish" | "written" | "polish" => "written_polish".to_string(),
-        _ => "light_clean".to_string(),
     }
 }
 
@@ -424,57 +334,6 @@ tier2_alpha = -0.5
         assert_eq!(clamped.tier2_model_dir, "~/models/qwen3-4b");
         assert!((clamped.tier2_margin_threshold - 10.0).abs() < 1e-6);
         assert!((clamped.tier2_alpha - 0.0).abs() < 1e-6);
-        assert!(!defaults.voice.enabled);
-        assert!(defaults.voice.live_preview);
-        assert!(defaults.voice.context_biasing);
-        assert_eq!(defaults.voice.hotkey, "right_option");
-        assert_eq!(defaults.voice.max_record_secs, 600);
-        assert_eq!(defaults.voice.output_style, "light_clean");
-        assert_eq!(defaults.voice.custom_fillers, "");
-        assert!(!defaults.voice.auto_unload_idle);
-        assert_eq!(defaults.voice.idle_unload_minutes, 5);
-        assert_eq!(defaults.voice.effective_idle_timeout_secs(), 0);
-
-        let voice_clamped = ChimeConfig::from_toml_str(
-            r#"
-[voice]
-enabled = true
-hotkey = "fn"
-live_preview = false
-max_record_secs = 9999
-output_style = "WRITTEN_POLISH"
-custom_fillers = "  那个, 就是说  "
-auto_unload_idle = true
-idle_unload_minutes = 9999
-"#,
-        )?;
-        assert!(voice_clamped.voice.enabled);
-        assert_eq!(voice_clamped.voice.hotkey, "fn");
-        assert!(!voice_clamped.voice.live_preview);
-        assert_eq!(voice_clamped.voice.max_record_secs, 1800);
-        assert_eq!(voice_clamped.voice.output_style, "written_polish");
-        assert_eq!(voice_clamped.voice.custom_fillers, "那个, 就是说");
-        assert!(voice_clamped.voice.auto_unload_idle);
-        assert_eq!(voice_clamped.voice.idle_unload_minutes, 1440);
-        assert_eq!(voice_clamped.voice.effective_idle_timeout_secs(), 1440 * 60);
-
-        let voice_min_idle = ChimeConfig::from_toml_str(
-            r#"
-[voice]
-auto_unload_idle = true
-idle_unload_minutes = 0
-"#,
-        )?;
-        assert_eq!(voice_min_idle.voice.idle_unload_minutes, 1);
-        assert_eq!(voice_min_idle.voice.effective_idle_timeout_secs(), 60);
-
-        let voice_fallback = ChimeConfig::from_toml_str(
-            r#"
-[voice]
-output_style = "unknown_mode"
-"#,
-        )?;
-        assert_eq!(voice_fallback.voice.output_style, "light_clean");
         Ok(())
     }
 }
