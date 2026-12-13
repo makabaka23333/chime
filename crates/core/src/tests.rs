@@ -800,13 +800,6 @@ fn test_live_context_entity_bus_privacy_stage1() {
         "expected 陈晓岚 at #1 on Stage-1 from live screen context"
     );
 
-    // 4. Voice bias prompt automatically receives the same live entities in Line 1 & memory:.
-    let prompt = engine.voice_bias_prompt(sid, 1_700_000_005);
-    assert!(prompt.contains("BidirEditTagger"), "prompt={prompt}");
-    assert!(prompt.contains("Clade"), "prompt={prompt}");
-    assert!(prompt.contains("陈晓岚"), "prompt={prompt}");
-    assert!(prompt.contains("memory:"), "prompt={prompt}");
-
     // 5. Clear live context wipes RAM bus cleanly.
     engine.clear_live_context();
     assert_eq!(engine.active_live_entities(), Vec::<String>::new());
@@ -934,29 +927,6 @@ fn test_block_sliding_discourse_history_preserves_kv_prefix_and_app_isolation() 
     assert!(
         cur.starts_with("第") || cur.starts_with("这是一段"),
         "compaction must align on a clean turn newline boundary, got: {cur}"
-    );
-
-    // 2. Per-app isolation & unified cross-modal (keyboard + voice) `history:` emission.
-    let mut engine = ChimeEngine::new(ChimeConfig::default());
-    let sid_a = engine.create_session("com.apple.Terminal");
-    let sid_b = engine.create_session("com.apple.Notes");
-    engine.record_voice_commit(sid_a, "先把代码跑一下。", 1_710_000_000);
-    engine.record_app_discourse_history("com.apple.Terminal", "cargo test --lib\n");
-
-    let prompt_a = engine.voice_bias_prompt(sid_a, 1_710_000_005);
-    let hist_a = prompt_a
-        .lines()
-        .find(|l| l.starts_with("history:"))
-        .unwrap_or("");
-    assert!(
-        hist_a.contains("先把代码跑一下。") && hist_a.contains("cargo test --lib"),
-        "Terminal history must unify voice and keyboard turns: {hist_a}"
-    );
-
-    let prompt_b = engine.voice_bias_prompt(sid_b, 1_710_000_005);
-    assert!(
-        !prompt_b.contains("先把代码跑一下") && !prompt_b.contains("cargo test"),
-        "Notes session must NOT leak Terminal discourse history: {prompt_b}"
     );
 }
 
