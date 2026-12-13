@@ -38,8 +38,6 @@ public struct ChimeReleaseManifest: Codable, Sendable, Equatable {
         return "0.17.1"
     }
 
-        return "0.19.0"
-    }
 }
 
 /// Metadata for official first-party `.imepack` cartridges available for 1-click installation.
