@@ -355,13 +355,6 @@ def build_samples(
             skipped_blocked += 1
             continue
 
-        if source == "voice":
-            surf_ids = vocab.encode(surface)
-            if len(surf_ids) < 3:
-                skipped_short += 1
-                continue
-            seq = [BOS_ID] + surf_ids[: max_seq_len - 1]
-            ce_start = 0
         else:
             left_ids = vocab.encode(left_ctx)[-max_left_tokens:] if left_ctx else []
             surf_ids = vocab.encode(surface)

@@ -126,7 +126,7 @@ def main() -> None:
             cat = classify_sample(surf, lctx)
             f.write(f"{cat}\t{args.scheme}\t{app}\t{lctx}\t{rkeys}\t{surf}\n")
 
-    # Build sanitized earlier-only training JSONL (typing + earlier voice commits, zero future overlap!)
+    # Build sanitized earlier-only training JSONL (typing, zero future overlap!)
     train_texts: List[dict] = []
     seen_train: Set[str] = set()
     for _, lctx, rkeys, surf, app, ts in train_rows:
@@ -148,40 +148,6 @@ def main() -> None:
             }
         )
 
-    # Also include strictly earlier voice commits from `input_timeline` (created_ms < split_ts * 1000)
-    voice_added = 0
-    if split_ts > 0:
-        v_rows = cur.execute(
-            """
-            SELECT app_bundle_id, text, created_ms
-            FROM input_timeline
-            WHERE modality = 'voice' AND created_ms < ?
-            ORDER BY created_ms ASC
-            """,
-            (split_ts * 1000,),
-        ).fetchall()
-        for app, txt, cms in v_rows:
-            t = (txt or "").strip()
-            if len(t) < 4 or not is_clean_text(t):
-                continue
-            if not any("\u4e00" <= c <= "\u9fff" for c in t):
-                continue
-            if t in seen_train or any(es in t for es in eval_surfaces if len(es) >= 6):
-                continue
-            seen_train.add(t)
-            train_texts.append(
-                {
-                    "source": "voice",
-                    "app": (app or "").strip() or "com.apple.TextEdit",
-                    "left_ctx": "",
-                    "keys": "",
-                    "surface": t,
-                    "text": t,
-                    "ts": int(cms // 1000),
-                }
-            )
-            voice_added += 1
-
     conn.close()
 
     train_path = args.out_dir / "personal_train.jsonl"
@@ -192,7 +158,7 @@ def main() -> None:
     print(
         f"[Personal Bench Built] clean_total={len(cleaned)} | "
         f"future_holdout={len(eval_rows)} -> {tsv_path} | "
-        f"earlier_train={len(train_texts)} (typing={len(train_texts) - voice_added}, voice={voice_added}) -> {train_path}",
+        f"earlier_train={len(train_texts)} (typing) -> {train_path}",
         flush=True,
     )
 

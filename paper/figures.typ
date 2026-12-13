@@ -91,13 +91,13 @@
     ),
     text(size: 10pt, weight: "bold", fill: violet)[$arrow.r$],
     arch-box(
-      "4. Unified Metal Runtime",
-      "Text + 3 ms Voice",
+      "4. Native Metal Runtime",
+      "Zero-Copy Lattice + GPU",
       [
         • Fused QKV/GateUp (`-84` dispatches)\
-        • `78 KB` CPU `CausalMelVad v2`\
-        • `Qwen3-ASR` (`51K` vocab, `3/4`-bit)\
-        • `PreviewVerify` + `3 ms` EditTagger\
+        • Fused Metal `GEMM` kernels\
+        • `mmap CHIMED02` (19.7 MB)\
+        • SNLM sparse row gather\
         • 100% offline Apple Silicon
       ],
       emerald-soft,
@@ -114,7 +114,7 @@
   )[
     #set par(justify: true, leading: 0.42em)
     #text(size: 6.95pt, fill: ink)[
-      *Unified Mixed-Precision, Representation Sharing & Bounded Execution*: Across 12L Tier-1 (`e8_l4`, 139.6 MB) and 51.6K-vocab `Qwen3-ASR` (`0.6B` 486 MiB / `Pro 1.7B` `a4e6d3` 853 MiB), protecting tied embeddings while aggressively quantizing transformer blocks (3–4 bit) preserves rare-token fidelity. Reusing Tier-1's $h_t$ powers `EAGLE-1L` and `SmartPunct`; on voice, `78 KB` CPU `CausalMelVad v2`, lossless `PreviewVerify` Pass 1, and bounded `3.06 ms` `BidirEditTagger` (`74.4 MB`) plus `0 MB` AR `[REWRITE]` deliver zero-fabrication offline dictation.
+      *Unified Mixed-Precision & Representation Sharing*: Across 12L Tier-1 (`e8_l4`, 139.6 MB) and 16L Tier-2 (`14B-BI-16L`, 481.3 MB), protecting tied embeddings while aggressively quantizing transformer blocks to 4 bits preserves rare-token fidelity and collapses the 4-bit KL gap 20× to `0.0049 nats`. Reusing Tier-1's $h_t$ powers preemptible `EAGLE-1L` and `SmartPunct` heads with zero keystroke blocking.
     ]
   ]
 ]
@@ -624,76 +624,3 @@
     ],
   )
 }
-
-// ─── Figure 5: End-to-End Offline Voice Pipeline (CausalMelVad v2 + Lossless Pass 1 + 3 ms BidirEditTagger) ───
-#let fig-voice-deliver() = block(
-  width: 100%,
-  stroke: 0.6pt + border-col,
-  radius: 6pt,
-  inset: 8.5pt,
-  fill: white,
-)[
-  #set par(justify: false, leading: 0.42em)
-  #show raw: set text(font: ("PT Mono", "JetBrains Mono NL", "DejaVu Sans Mono"), size: 0.89em)
-  #grid(
-    columns: (1.28fr, 10pt, 1.42fr, 10pt, 1.30fr),
-    align: (left + horizon, center + horizon, left + horizon, center + horizon, left + horizon),
-    arch-box(
-      "Frontend + Pass 1 Acoustic",
-      "78 KB VAD + 51K ASR",
-      [
-        • `CausalMelVad v2` (CPU, `1.4–8.6 ms`)\
-        #h(6pt) trims dead air & `>900 ms` pauses\
-        • `0.6B` (486 MiB) / `Pro 1.7B` (`a4e6d3`)\
-        • Strictly isolated from `prev:` (`0/10` Sil.)\
-        • Live preview + *lossless `PreviewVerify`*\
-        #h(6pt) (`forced_len=0`, 100% cold-exact)
-      ],
-      teal-soft,
-      teal,
-    ),
-    text(size: 10pt, weight: "bold", fill: teal)[$arrow.r$],
-    arch-box(
-      "Pass 2: Bounded Edit-Tagging & AR",
-      "3.06 ms BidirTagger + 0 MB AR",
-      [
-        • *Fast Path (`[APPEND]`/`[NOOP]`)*: 6L\
-        #h(6pt) `BidirEditTagger` (`74.4 MB`, *3.06 ms*)\
-        • Bounded `{KEEP, DEL, SUB_B, SUB_I}`\
-        #h(6pt) + 6 punct + bilinear RAG pointer\
-        • *Structural Non-Fabrication* (Prop. 2)\
-        • *Cross-Sent `[REWRITE]`*: `0 MB` AR + `PLD`
-      ],
-      violet-soft,
-      violet,
-    ),
-    text(size: 10pt, weight: "bold", fill: violet)[$arrow.r$],
-    arch-box(
-      "MECE Commit & Phonetic RAG",
-      "< 0.5 ms Cross-Lingual Loop",
-      [
-        • `[APPEND]`: bounded tag realization\
-        • `[REWRITE]`: minimal UTF-16 diff\
-        #h(6pt) (entity fix, slot edit, rollback)\
-        • `[NOOP]`: silent abort; `prev` intact\
-        • Cross-lingual skeleton RAG (`<0.5 ms`):\
-        #h(6pt) `第八个` $arrow.r$ `debug`, `四比特` $arrow.r$ `4-bit`
-      ],
-      emerald-soft,
-      emerald,
-    ),
-  )
-  #v(5.2pt)
-  #block(
-    width: 100%,
-    fill: amber-soft,
-    stroke: (thickness: 0.6pt, paint: amber, dash: "dashed"),
-    radius: 4pt,
-    inset: (x: 8pt, y: 4.2pt),
-  )[
-    #set par(justify: true, leading: 0.42em)
-    #text(size: 6.95pt, fill: ink)[
-      *Closed-Loop Offline Cross-Lingual Phonetic Memory*: Four zero-cloud signals populate a single local SQLite store indexed by Mandarin fuzzy syllables and English consonant skeletons (`< 0.5 ms`): *(1)* `[REWRITE]` entity diffs (`F1` $arrow.r$ `Fn`), *(2)* Selection-as-Replace overrides, *(3)* passive 20 s Backspace+retype phonetic repairs, and *(4)* pre-speech high-information document extraction (`log P < -4.25` or OOV).
-    ]
-  ]
-]

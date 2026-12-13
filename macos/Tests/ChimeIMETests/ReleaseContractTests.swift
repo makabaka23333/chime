@@ -38,14 +38,13 @@ final class ReleaseContractTests: XCTestCase {
         XCTAssertFalse(cfg.fuzzy.en_eng)
         XCTAssertEqual(cfg.candidate_theme, "system")
 
-        // 2. Round-trip config mutation back into Rust (including v0.31.0 fields: 28pt font,
-        // apple_native theme, network_proxy, date_time_shortcuts, allow_clipboard_fallback)
+        // 2. Round-trip config mutation back into Rust (including 28pt font, apple_native theme,
+        // network_proxy, date_time_shortcuts)
         cfg.candidate_theme = "apple_native"
         cfg.candidate_font_size = 28
         cfg.page_size = 7
         cfg.network_proxy = "http://127.0.0.1:7890"
         cfg.date_time_shortcuts = false
-        cfg.voice.allow_clipboard_fallback = true
         let encodedCfg = try JSONEncoder().encode(cfg)
         let encodedStr = try XCTUnwrap(String(data: encodedCfg, encoding: .utf8))
         let setOk = encodedStr.withCString { chime_set_config_json(engine, $0) }
@@ -62,7 +61,6 @@ final class ReleaseContractTests: XCTestCase {
         XCTAssertEqual(cfg2.page_size, 7)
         XCTAssertEqual(cfg2.network_proxy, "http://127.0.0.1:7890")
         XCTAssertFalse(cfg2.date_time_shortcuts)
-        XCTAssertTrue(cfg2.voice.allow_clipboard_fallback)
 
         // 3. Engine status JSON decodes cleanly into ChimeStatusDTO
         let statusPtr = try XCTUnwrap(chime_get_status_json(engine))
@@ -99,7 +97,7 @@ final class ReleaseContractTests: XCTestCase {
         )
         XCTAssertEqual(report.habits_merged, 0)
 
-        // 6. Cross-modal live context entity bus C-ABI round-trip + secret rejection
+        // 6. Live context entity bus C-ABI round-trip + secret rejection
         let secretCount = "export API_KEY=sk-proj-secret123456".withCString {
             chime_ingest_live_context_text(engine, $0)
         }
@@ -108,11 +106,6 @@ final class ReleaseContractTests: XCTestCase {
             chime_ingest_live_context_text(engine, $0)
         }
         XCTAssertGreaterThanOrEqual(ingestedCount, 3)
-        let biasPtr = try XCTUnwrap("".withCString { chime_voice_bias_prompt(engine, sid, $0) })
-        defer { chime_string_free(biasPtr) }
-        let biasPrompt = String(cString: biasPtr)
-        XCTAssertTrue(biasPrompt.contains("BidirEditTagger"), "biasPrompt=\(biasPrompt)")
-        XCTAssertTrue(biasPrompt.contains("陈晓岚"), "biasPrompt=\(biasPrompt)")
         chime_clear_live_context(engine)
     }
 

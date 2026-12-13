@@ -7,11 +7,11 @@
 pub mod config;
 pub mod datetime;
 pub mod emoji;
+mod entity_intel;
 pub mod key;
 pub mod personalize;
 pub mod punctuation;
 pub mod sanitize;
-mod voice_bridge;
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -41,11 +41,10 @@ pub use chime_phonetics::{TouchKeyAlt, TouchKeyHint};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::voice_bridge::find_phonetic_repair_span;
 pub use crate::{
     config::{
         CandidateLayout, CandidateMaterial, CandidateTheme, ChimeConfig, ConfigError,
-        EnglishToggleKey, ShiftCommitMode, VoiceConfig,
+        EnglishToggleKey, ShiftCommitMode,
     },
     key::{KeyEvent, VirtualKey},
     personalize::{
@@ -231,11 +230,6 @@ struct InputSession {
     /// Space or punctuation before the coalesce timer expires).
     #[cfg(feature = "neural-mlx")]
     pending_route_a_gen: Option<u64>,
-    /// Most recent finalized voice dictation commit `(text, epoch_secs)` for passive keyboard
-    /// retype correction learning and unified rolling context.
-    last_voice_commit: Option<(String, u64)>,
-    /// Row ID of the most recent `voice_debug_log` entry for linking cross-modal repairs.
-    last_voice_log_id: i64,
 }
 
 impl InputSession {
@@ -275,8 +269,6 @@ impl InputSession {
             last_route_a_checkpoint_len: 0,
             #[cfg(feature = "neural-mlx")]
             pending_route_a_gen: None,
-            last_voice_commit: None,
-            last_voice_log_id: 0,
         }
     }
 
@@ -338,7 +330,7 @@ impl InputSession {
 }
 
 /// RAM-only live screen/window/clipboard or explicit-correction entity shared across Keyboard
-/// (Stage-1 + Route A) and Voice (`PhoneticRAG` + Pass 1).
+/// (Stage-1 + Route A).
 #[derive(Debug, Clone)]
 struct LiveContextEntity {
     surface: String,
@@ -411,14 +403,14 @@ pub struct ChimeEngine {
     /// 30-min TTL, zero disk persistence).
     recent_entities: VecDeque<(String, Instant)>,
     /// RAM-only live screen/window/clipboard context entities shared across Keyboard (Stage-1 +
-    /// Route A) and Voice (`PhoneticRAG` + Pass 1). Strictly 10-min TTL, max 64 entries, sanitized
+    /// Route A). Strictly 10-min TTL, max 64 entries, sanitized
     /// against secrets/PII, zero disk writes.
     live_context_entities: VecDeque<LiveContextEntity>,
     /// RAM-only per-app verified rolling committed context `(app_bundle_id -> (tail_text,
     /// last_commit_at))` (20-min TTL, block-sliding 1,200-char cap) used as fallback whenever
     /// macOS AX returns empty `left_context` (terminals, Electron, canvas apps).
     app_rolling_context: HashMap<String, (String, Instant)>,
-    /// RAM-only per-app unified cross-modal (keyboard + voice) block-sliding discourse history
+    /// RAM-only per-app block-sliding discourse history
     /// `(app_bundle_id -> (history_text, last_commit_at))` (20-min TTL, append-only up to 1,200
     /// chars then compacted to ~600 chars on a `\n` turn boundary for GPU KV Prefix Cache reuse).
     /// Consumed exclusively by Pass 2 `[HISTORY]` (`v13+`); NEVER fed into Pass 1 acoustics.
@@ -975,7 +967,7 @@ impl ChimeEngine {
 
     /// Ingests sanitized, RAM-only entities from live macOS screen context (active window title,
     /// focused document text, or newly updated non-secret clipboard snippet) into the shared
-    /// cross-modal entity bus feeding BOTH Keyboard (Stage-1 + Route A) and Voice (`PhoneticRAG`).
+    /// entity bus feeding the keyboard (Stage-1 + Route A).
     /// Automatically scopes passive captures to the currently active session's app bundle ID so
     /// stale prose from one app never hijacks Pass 1 acoustics in another app.
     pub fn ingest_live_context_text(&mut self, raw_text: &str) -> usize {
@@ -987,12 +979,16 @@ impl ChimeEngine {
     }
 
     /// App-scoped variant of [`Self::ingest_live_context_text`].
-    pub fn ingest_live_context_text_for_app(&mut self, raw_text: &str, app_bundle_id: &str) -> usize {
+    pub fn ingest_live_context_text_for_app(
+        &mut self,
+        raw_text: &str,
+        app_bundle_id: &str,
+    ) -> usize {
         let trimmed = raw_text.trim();
         if trimmed.is_empty() || sanitize::is_sensitive_or_secret_text(trimmed) {
             return 0;
         }
-        let extracted = voice_bridge::extract_surrounding_entities(&self.lexicon, trimmed, 20);
+        let extracted = entity_intel::extract_surrounding_entities(&self.lexicon, trimmed, 20);
         let mut count = 0usize;
         for surface in extracted {
             if self.promote_live_entity_scoped(&surface, app_bundle_id, false) {
@@ -1020,25 +1016,6 @@ impl ChimeEngine {
             .collect()
     }
 
-    /// Returns live entities scoped to `app_bundle_id` plus explicit cross-app user corrections
-    /// (`app_bundle_id.is_empty()`), newest first. Used for Pass 1's unconditional pre-speech
-    /// acoustic prompt so passive text captured in another app (e.g. a browser chat) never
-    /// degrades acoustics in the current app (e.g. a terminal or IDE).
-    #[must_use]
-    pub(crate) fn active_live_entities_for_app(&self, app_bundle_id: &str) -> Vec<String> {
-        let now = Instant::now();
-        self.live_context_entities
-            .iter()
-            .rev()
-            .filter(|e| {
-                now.saturating_duration_since(e.last_seen) < Duration::from_mins(10)
-                    && (e.app_bundle_id.is_empty()
-                        || (!app_bundle_id.is_empty() && e.app_bundle_id == app_bundle_id))
-            })
-            .map(|e| e.surface.clone())
-            .collect()
-    }
-
     /// Promotes an explicit user correction or verified entity globally across apps (`app_bundle_id
     /// = ""`).
     pub(crate) fn promote_live_entity(&mut self, surface: &str) -> bool {
@@ -1058,7 +1035,7 @@ impl ChimeEngine {
         // Passive screen/AX captures must pass strict information-theoretic entropy gating so
         // everyday conversational phrases never poison the cross-modal entity bus.
         if !is_explicit_correction
-            && !voice_bridge::is_high_information_entity(&self.lexicon, trimmed)
+            && !entity_intel::is_high_information_entity(&self.lexicon, trimmed)
         {
             return false;
         }
@@ -1724,7 +1701,8 @@ impl ChimeEngine {
                 | VirtualKey::PageDown
                 | VirtualKey::Other(0x73 | 0x77) => {
                     // Cursor moved to an unknown document offset; clear cached `left_context` so
-                    // stale trailing CJK never injects a stray Pangu space after English/whitespace.
+                    // stale trailing CJK never injects a stray Pangu space after
+                    // English/whitespace.
                     self.sessions[idx].left_context.clear();
                     self.sessions[idx].last_committed_char = None;
                     self.sessions[idx].ghost_suggestion = None;
@@ -2204,7 +2182,7 @@ impl ChimeEngine {
             && let Some((rolling, ts)) = self.app_rolling_context.get(app_id)
             && Instant::now().saturating_duration_since(*ts) < Duration::from_mins(20)
         {
-            // Feed at most the last 128 chars of this app's unified keyboard+voice rolling history
+            // Feed at most the last 128 chars of this app's rolling history
             // (preserving `\n` turn boundaries so a previous submitted command never glues directly
             // onto a brand-new sentence).
             let char_cnt = rolling.chars().count();
@@ -3133,9 +3111,9 @@ impl ChimeEngine {
                 );
                 // 1-correction instant cross-modal promotion: when the user explicitly selects a
                 // non-#1 high-information entity on keyboard, immediately promote it to the shared
-                // live entity bus so BOTH Keyboard and Voice recall it on the very next turn
+                // live entity bus so the next turn recalls it
                 // (`0 ms`).
-                if voice_bridge::is_high_information_entity(&self.lexicon, &final_text) {
+                if entity_intel::is_high_information_entity(&self.lexicon, &final_text) {
                     let _ = self.promote_live_entity(&final_text);
                 }
             } else if let Some((prev_reading, prev_word)) = &self.sessions[idx].last_auto_committed
@@ -3144,7 +3122,7 @@ impl ChimeEngine {
             {
                 self.user_store
                     .record_negative_feedback(&full_keys, prev_word, &final_text);
-                if voice_bridge::is_high_information_entity(&self.lexicon, &final_text) {
+                if entity_intel::is_high_information_entity(&self.lexicon, &final_text) {
                     let _ = self.promote_live_entity(&final_text);
                 }
             }
@@ -3153,47 +3131,10 @@ impl ChimeEngine {
                 .record_commit(learn_key, &final_text, &app_id, now_epoch_secs);
         }
 
-        // Implicit post-voice keyboard correction feedback: if within 60s of a voice commit the
-        // user types a phonetically matching replacement word (`受精体` -> Backspace + `瘦金体`),
-        // immediately elevate the corrected entity AND record the exact `(wrong -> right)` pair
-        // on the unified millisecond input timeline for offline scoring & local adaptation.
-        let now_ms = now_epoch_secs.saturating_mul(1000);
-        let last_voice_log_id = self.sessions[idx].last_voice_log_id;
-        if let Some((voice_text, voice_ts)) = self.sessions[idx].last_voice_commit.clone()
-            && now_epoch_secs.saturating_sub(voice_ts) <= 60
-            && let Some(wrong_span) = find_phonetic_repair_span(&voice_text, &final_text)
-        {
-            // 1-correction instant cross-modal promotion: purge the misrecognized span, boost
-            // SQLite weight 3x, AND push into the shared live entity bus so the next voice
-            // utterance recalls the exact fix at 0 ms!
-            if let Some(wrong_reading) = voice_bridge::derive_entity_reading(&wrong_span) {
-                self.user_store
-                    .demote_or_purge_misrecognition(&wrong_reading, &wrong_span);
-            }
+        if self.config.record_training_samples {
+            let now_ms = now_epoch_secs.saturating_mul(1000);
             self.user_store
-                .record_commit(learn_key, &final_text, &app_id, now_epoch_secs);
-            self.user_store
-                .record_commit(learn_key, &final_text, &app_id, now_epoch_secs);
-            let _ = self.promote_live_entity(&final_text);
-            self.user_store.record_timeline_event(
-                now_ms,
-                "keyboard_repair",
-                &app_id,
-                &final_text,
-                &wrong_span,
-                &final_text,
-                last_voice_log_id,
-            );
-        } else if self.config.record_training_samples || self.config.voice.debug_mode {
-            self.user_store.record_timeline_event(
-                now_ms,
-                "keyboard",
-                &app_id,
-                &final_text,
-                "",
-                "",
-                0,
-            );
+                .record_timeline_event(now_ms, "keyboard", &app_id, &final_text, "", "");
         }
 
         // Online contextual bigram learning (`prev_word -> final_text`)!
@@ -3243,16 +3184,6 @@ impl ChimeEngine {
             return;
         }
         append_block_sliding_window(&mut self.app_rolling_context, app_bundle_id, text);
-        append_block_sliding_window(&mut self.app_discourse_history, app_bundle_id, text);
-    }
-
-    pub(crate) fn record_app_discourse_history(&mut self, app_bundle_id: &str, text: &str) {
-        if app_bundle_id.is_empty()
-            || text.is_empty()
-            || sanitize::is_sensitive_or_secret_text(text)
-        {
-            return;
-        }
         append_block_sliding_window(&mut self.app_discourse_history, app_bundle_id, text);
     }
 
@@ -3596,7 +3527,8 @@ impl ChimeEngine {
         if ch == 0 {
             if event.virtual_key() == VirtualKey::Return {
                 let typed_word = std::mem::take(&mut self.sessions[idx].en_word_buffer);
-                let was_tainted = std::mem::replace(&mut self.sessions[idx].en_token_tainted, false);
+                let was_tainted =
+                    std::mem::replace(&mut self.sessions[idx].en_token_tainted, false);
                 if !was_tainted && !typed_word.is_empty() {
                     self.learn_inline_english_word(idx, &typed_word, now_epoch_secs);
                 }
@@ -3655,8 +3587,8 @@ impl ChimeEngine {
             return base_unhandled;
         }
 
-        // 4. Word-boundary delimiters (`Space` or sentence punctuation) trigger spelling check
-        //    and cross-modal personal English entity learning (non-secure, untainted tokens only).
+        // 4. Word-boundary delimiters (`Space` or sentence punctuation) trigger spelling check and
+        //    cross-modal personal English entity learning (non-secure, untainted tokens only).
         if matches!(ch, b' ' | b',' | b'.' | b'!' | b'?' | b';' | b':') {
             self.sessions[idx].en_last_autocorrect = None;
             let typed_word = std::mem::take(&mut self.sessions[idx].en_word_buffer);
@@ -3702,50 +3634,22 @@ impl ChimeEngine {
 
     /// Learns high-information technical/proper English words typed in inline English mode
     /// (`Synapse`, `Capsid`, `Fluor`, `Cilia`, `ligand`, `Kubernetes`, `Chronos`) into persistent
-    /// `user_store` and RAM-only `live_context_entities`, and detects post-voice English phonetic
-    /// repairs (`cineapps`/`Cinaps` -> `Synapse`, `Phlour`/`Flare` -> `Fluor`) within 60 seconds.
+    /// `user_store` and RAM-only `live_context_entities`.
     fn learn_inline_english_word(&mut self, idx: usize, typed_word: &str, now_epoch_secs: u64) {
         let trimmed = typed_word.trim();
         if !(3..=24).contains(&trimmed.len()) || !trimmed.bytes().all(|b| b.is_ascii_alphabetic()) {
             return;
         }
-        if !voice_bridge::is_high_information_entity(&self.lexicon, trimmed) {
+        if !entity_intel::is_high_information_entity(&self.lexicon, trimmed) {
             return;
         }
-        let Some(reading) = voice_bridge::derive_entity_reading(trimmed) else {
+        let Some(reading) = entity_intel::derive_entity_reading(trimmed) else {
             return;
         };
         let app_id = self.sessions[idx].app_bundle_id.clone();
         self.user_store
             .record_commit(&reading, trimmed, &app_id, now_epoch_secs);
         let _ = self.promote_live_entity(trimmed);
-
-        if let Some((voice_text, voice_ts)) = self.sessions[idx].last_voice_commit.clone()
-            && now_epoch_secs.saturating_sub(voice_ts) <= 60
-            && let Some(wrong_span) = find_phonetic_repair_span(&voice_text, trimmed)
-        {
-            if let Some(wrong_reading) = voice_bridge::derive_entity_reading(&wrong_span) {
-                self.user_store
-                    .demote_or_purge_misrecognition(&wrong_reading, &wrong_span);
-            }
-            self.user_store
-                .record_commit(&reading, trimmed, &app_id, now_epoch_secs);
-            self.user_store
-                .record_commit(&reading, trimmed, &app_id, now_epoch_secs);
-            self.user_store
-                .record_negative_feedback(&reading, &wrong_span, trimmed);
-            let now_ms = now_epoch_secs.saturating_mul(1000);
-            let last_voice_log_id = self.sessions[idx].last_voice_log_id;
-            self.user_store.record_timeline_event(
-                now_ms,
-                "keyboard_repair",
-                &app_id,
-                trimmed,
-                &wrong_span,
-                trimmed,
-                last_voice_log_id,
-            );
-        }
     }
 
     fn try_autocorrect_inline_english(
@@ -3989,10 +3893,6 @@ fn extract_tab_only_completion(cands: &mut Vec<Candidate>) -> Option<Candidate> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::voice_bridge::{
-        generate_filler_deletion_proposals, is_high_information_entity,
-        is_phonetic_repair_of_voice, strip_custom_voice_fillers,
-    };
 
     fn key(ascii_char: u8, key_code: u16) -> KeyEvent {
         KeyEvent {
@@ -4251,10 +4151,14 @@ mod tests {
         let mut engine = ChimeEngine::default();
         let sid = engine.create_session("com.mitchellh.ghostty");
 
-        // 1. Direct boundary helper: ONLY CJK <-> ASCII alnum gets a space; never EN+EN or after space!
+        // 1. Direct boundary helper: ONLY CJK <-> ASCII alnum gets a space; never EN+EN or after
+        //    space!
         assert_eq!(apply_boundary_pangu_spacing("你好", "Rust", true), " Rust");
         assert_eq!(apply_boundary_pangu_spacing("Rust", "你好", true), " 你好");
-        assert_eq!(apply_boundary_pangu_spacing("hello", "world", true), "world");
+        assert_eq!(
+            apply_boundary_pangu_spacing("hello", "world", true),
+            "world"
+        );
         assert_eq!(apply_boundary_pangu_spacing("你好 ", "Rust", true), "Rust");
         assert_eq!(apply_boundary_pangu_spacing("Rust ", "你好", true), "你好");
         assert_eq!(apply_boundary_pangu_spacing("", "Rust", true), "Rust");
@@ -4688,204 +4592,6 @@ mod tests {
     }
 
     #[test]
-    fn test_voice_custom_fillers_and_proposals() {
-        // Custom fillers strip unquoted occurrences and clean dangling commas while preserving
-        // quoted mentions.
-        assert_eq!(
-            strip_custom_voice_fillers("可以，那个发布了。", "那个, 就是说"),
-            "可以发布了。"
-        );
-        assert_eq!(
-            strip_custom_voice_fillers("我说的词儿是“那个”，可以发布了。", "那个"),
-            "我说的词儿是“那个”，可以发布了。"
-        );
-        // Never erase the entire utterance if it only contains the custom filler.
-        assert_eq!(strip_custom_voice_fillers("那个。", "那个"), "那个。");
-
-        // Ambiguous filler proposal generator produces clean deletion variants outside quotes.
-        let props = generate_filler_deletion_proposals("可以，那个发布了。");
-        assert!(
-            props.iter().any(|p| p == "可以发布了。"),
-            "expected filler deletion proposal in {props:?}"
-        );
-        let quoted_props = generate_filler_deletion_proposals("我说的词儿是“那个”。");
-        assert!(
-            quoted_props.is_empty(),
-            "quoted filler must not generate deletion proposals: {quoted_props:?}"
-        );
-    }
-
-    #[test]
-    #[allow(clippy::too_many_lines)]
-    fn test_voice_closed_loop_entities_diff_and_phonetic_repair() {
-        let mut engine = ChimeEngine::new(ChimeConfig::default());
-        engine
-            .lexicon
-            .insert_pinyin_word("我们", "wo men", -2.5, false);
-        engine
-            .lexicon
-            .insert_pinyin_word("基座", "ji zuo", -6.2, false);
-        engine
-            .lexicon
-            .insert_pinyin_word("瘦金体", "shou jin ti", -6.8, false);
-
-        // Information-theoretic entity selection: rare 2-char domain words & ASCII pass, common
-        // high-frequency 2-char stopwords (`我们`) and 2-letter English stopwords (`is`) do not.
-        assert!(is_high_information_entity(&engine.lexicon, "基座"));
-        assert!(is_high_information_entity(&engine.lexicon, "苹方"));
-        assert!(is_high_information_entity(&engine.lexicon, "Fn"));
-        assert!(!is_high_information_entity(&engine.lexicon, "我们"));
-        assert!(!is_high_information_entity(&engine.lexicon, "is"));
-
-        // Pre-speech surrounding document context extracts high-surprisal entities.
-        let sid = engine.create_session("com.apple.TextEdit");
-        let prompt = engine.voice_bias_prompt_with_context(
-            sid,
-            "我们在讨论北宋徽宗皇帝的瘦金体和基座字体，以及 Fn 键在 Qwen3-ASR 里的触发。",
-            1_700_000_000,
-        );
-        assert!(prompt.contains("瘦金体"), "prompt={prompt}");
-        assert!(prompt.contains("基座"), "prompt={prompt}");
-        assert!(prompt.contains("Fn"), "prompt={prompt}");
-        assert!(prompt.contains("Qwen3-ASR"), "prompt={prompt}");
-        assert!(!prompt.contains("我们"), "prompt={prompt}");
-
-        // Pure-voice `[REPLACE]` diff extraction & immediate bias promotion.
-        let learned_fn = engine.record_voice_correction(
-            sid,
-            "因为我们在说话的时候是一直摁住F1的。",
-            "因为我们在说话的时候是一直摁住Fn的。",
-            1_700_000_010,
-        );
-        assert_eq!(learned_fn.as_deref(), Some("Fn"));
-
-        let learned_jz =
-            engine.record_voice_correction(sid, "机作字体。", "基座字体。", 1_700_000_020);
-        assert_eq!(learned_jz.as_deref(), Some("基座"));
-
-        let next_prompt = engine.voice_bias_prompt(sid, 1_700_000_025);
-        assert!(next_prompt.contains("基座"), "next_prompt={next_prompt}");
-        assert!(next_prompt.contains("Fn"), "next_prompt={next_prompt}");
-
-        // Phonetic repair detection for passive keyboard Backspace+retype learning.
-        assert!(is_phonetic_repair_of_voice("机作字体很清晰。", "基座"));
-        assert!(is_phonetic_repair_of_voice(
-            "北宋徽宗皇帝的受精体。",
-            "瘦金体"
-        ));
-        assert!(!is_phonetic_repair_of_voice("今天天气很好。", "基座"));
-
-        // Common 3-char discourse phrases must not crowd out rare lifetime personal entities,
-        // and `瘦金体` split across multiple Pinyin readings must aggregate & surface in both
-        // pre-speech line 1 AND lifetime `memory:` line 2 (even months later!).
-        assert!(!is_high_information_entity(&engine.lexicon, "你看看"));
-        assert!(!is_high_information_entity(&engine.lexicon, "是不是"));
-        for _ in 0..15 {
-            engine
-                .user_store
-                .record_commit("nikankan", "你看看", "", 1_700_000_030);
-            engine
-                .user_store
-                .record_commit("shibushi", "是不是", "", 1_700_000_030);
-        }
-        engine
-            .user_store
-            .record_commit("shoujinti", "瘦金体", "", 1_690_000_000);
-        engine
-            .user_store
-            .record_commit("shoujingti", "瘦金体", "", 1_690_000_000);
-        let far_future_prompt = engine.voice_bias_prompt(sid, 1_710_000_000);
-        assert!(
-            far_future_prompt.contains("memory:") && far_future_prompt.contains("瘦金体"),
-            "expected lifetime memory recall for 瘦金体 months later, got: {far_future_prompt}"
-        );
-        assert!(
-            !far_future_prompt.contains("你看看") && !far_future_prompt.contains("是不是"),
-            "discourse stopwords should not pollute prompt: {far_future_prompt}"
-        );
-
-        // Flight-recorder #752/#753/#754/#756: raw ASR OOV hallucinations (`cineapps`, `cannap`)
-        // must NOT self-pollute Pass 1 pre-speech bias or `memory:` (`user_habits`), whereas typing
-        // `Synapse ` in inline English mode immediately learns `Synapse` AND detects the post-voice
-        // English phonetic repair!
-        engine.record_voice_commit(sid, "cineapps还有什么需要去做的事情呢？", 1_710_000_010);
-        let bias_after_asr = engine.voice_bias_prompt(sid, 1_710_000_012);
-        let non_history_lines: String = bias_after_asr
-            .lines()
-            .filter(|l| !l.starts_with("history:"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert!(
-            !non_history_lines.contains("cineapps"),
-            "unverified ASR OOV hallucination must not pollute Pass 1 or personal memory: {non_history_lines}"
-        );
-        assert!(is_phonetic_repair_of_voice(
-            "cineapps还有什么需要去做的事情呢？",
-            "Synapse"
-        ));
-        assert!(is_phonetic_repair_of_voice("在Ligang的下面", "ligand"));
-        assert!(is_phonetic_repair_of_voice(
-            "另外，Phlour应用还没有注册到Cilera里面。",
-            "Fluor"
-        ));
-        assert!(is_phonetic_repair_of_voice(
-            "另外，Phlour应用还没有注册到Cilera里面。",
-            "Cilia"
-        ));
-        // Acronym, split-token, and compound-word phonetic repair capture (Stage 1B):
-        assert!(is_phonetic_repair_of_voice("写到IFC里面去。", "RFC"));
-        assert!(is_phonetic_repair_of_voice("写个FC文档。", "RFC"));
-        assert!(is_phonetic_repair_of_voice("网上没有一个ISDN的数据库吗？", "ISBN"));
-        assert!(is_phonetic_repair_of_voice("我现在自己的C NAPS怎么样？", "Synapse"));
-        assert!(is_phonetic_repair_of_voice("然后在TestFly里面设置。", "TestFlight"));
-        // Unverified ALLCAPS/CamelCase ASR commits must NEVER self-poison Pass 1 or `user_habits`:
-        engine.record_voice_commit(sid, "写到IFC里面然后在TestFly验证ISDN。", 1_710_000_015);
-        let after_raw_voice = engine.voice_bias_prompt(sid, 1_710_000_016);
-        let after_raw_non_history: String = after_raw_voice
-            .lines()
-            .filter(|l| !l.starts_with("history:"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert!(
-            !after_raw_non_history.contains("IFC")
-                && !after_raw_non_history.contains("TestFly")
-                && !after_raw_non_history.contains("ISDN"),
-            "unverified ASR acronyms/CamelCase must not self-poison user_habits: {after_raw_non_history}"
-        );
-        // L2 Scene Memory isolation: Chrome `文体` preference must not overtake Ghostty's 20x `问题`.
-        for _ in 0..20 {
-            engine.user_store.record_commit(
-                "wenti",
-                "问题",
-                "com.mitchellh.ghostty",
-                1_710_000_018,
-            );
-        }
-        engine
-            .user_store
-            .record_negative_feedback("wenti", "问题", "文体");
-        let ghostty_wenti = engine
-            .user_store
-            .score_boost("wenti", "问题", "com.mitchellh.ghostty", 1_710_000_019);
-        let ghostty_wenti_alt = engine
-            .user_store
-            .score_boost("wenti", "文体", "com.mitchellh.ghostty", 1_710_000_019);
-        assert!(
-            ghostty_wenti > ghostty_wenti_alt,
-            "Ghostty L2 scene affinity for 问题 ({ghostty_wenti}) must beat cross-app override 文体 ({ghostty_wenti_alt})"
-        );
-        engine.inline_english_mode = true;
-        for &b in b"Synapse " {
-            let _ = engine.process_key(sid, key(b, 0), 1_710_000_020);
-        }
-        let after_en_type = engine.voice_bias_prompt(sid, 1_710_000_025);
-        assert!(
-            after_en_type.contains("Synapse"),
-            "typed inline English entity `Synapse` must enter voice memory immediately: {after_en_type}"
-        );
-    }
-
-    #[test]
     fn test_should_apply_2d_touch_neighbor_hints_and_trim_on_memory_warning() {
         let mut engine = ChimeEngine::new(ChimeConfig::default());
         engine
@@ -4938,7 +4644,7 @@ mod tests {
     }
 
     #[test]
-    fn test_live_context_entity_bus_privacy_stage1_and_voice_recall() {
+    fn test_live_context_entity_bus_privacy_stage1() {
         let mut engine = ChimeEngine::default();
         let sid = engine.create_session("com.mitchellh.ghostty");
 
@@ -4986,13 +4692,6 @@ mod tests {
             Some("陈晓岚"),
             "expected 陈晓岚 at #1 on Stage-1 from live screen context"
         );
-
-        // 4. Voice bias prompt automatically receives the same live entities in Line 1 & memory:.
-        let prompt = engine.voice_bias_prompt(sid, 1_700_000_005);
-        assert!(prompt.contains("BidirEditTagger"), "prompt={prompt}");
-        assert!(prompt.contains("Clade"), "prompt={prompt}");
-        assert!(prompt.contains("陈晓岚"), "prompt={prompt}");
-        assert!(prompt.contains("memory:"), "prompt={prompt}");
 
         // 5. Clear live context wipes RAM bus cleanly.
         engine.clear_live_context();
@@ -5108,7 +4807,10 @@ mod tests {
                 break;
             }
         }
-        assert!(compacted, "exceeding 1200 chars must trigger block compaction");
+        assert!(
+            compacted,
+            "exceeding 1200 chars must trigger block compaction"
+        );
         let cur = &store["com.apple.Terminal"].0;
         assert!(
             cur.chars().count() <= 700,
@@ -5118,29 +4820,6 @@ mod tests {
         assert!(
             cur.starts_with("第") || cur.starts_with("这是一段"),
             "compaction must align on a clean turn newline boundary, got: {cur}"
-        );
-
-        // 2. Per-app isolation & unified cross-modal (keyboard + voice) `history:` emission.
-        let mut engine = ChimeEngine::new(ChimeConfig::default());
-        let sid_a = engine.create_session("com.apple.Terminal");
-        let sid_b = engine.create_session("com.apple.Notes");
-        engine.record_voice_commit(sid_a, "先把代码跑一下。", 1_710_000_000);
-        engine.record_app_discourse_history("com.apple.Terminal", "cargo test --lib\n");
-
-        let prompt_a = engine.voice_bias_prompt(sid_a, 1_710_000_005);
-        let hist_a = prompt_a
-            .lines()
-            .find(|l| l.starts_with("history:"))
-            .unwrap_or("");
-        assert!(
-            hist_a.contains("先把代码跑一下。") && hist_a.contains("cargo test --lib"),
-            "Terminal history must unify voice and keyboard turns: {hist_a}"
-        );
-
-        let prompt_b = engine.voice_bias_prompt(sid_b, 1_710_000_005);
-        assert!(
-            !prompt_b.contains("先把代码跑一下") && !prompt_b.contains("cargo test"),
-            "Notes session must NOT leak Terminal discourse history: {prompt_b}"
         );
     }
 }

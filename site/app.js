@@ -97,48 +97,40 @@ const I18N_EN = {
   "nav.releases": "Release Notes",
   "hero.eyebrow": "macOS 14+ · Apple Silicon · Apple Notarized · 100% Offline · MIT / Apache-2.0",
   "hero.title": "139.6 MB 12-Layer SNLM breaks 94% solo — up to 94.55% blind holdout with 481 MB Tier-2.",
-  "hero.lead": "Chime is a 100% offline neural Chinese Pinyin IME and dual-tier offline bilingual voice engine for Apple Silicon written in Rust and Swift 6. On keyboard input, our 139.6 MB BI-12L SOUP-50 + SNLM backbone (13.1 ms/keystroke p50) reaches 94.06% solo blind holdout and 94.55% (MRR 0.9560) with our 481 MB 14B-BI-16L Tier-2, plus offline AirDrop .chimesync lexicon sync across Mac and iPhone. On voice input, switch between Wave 15 Standard (0.6B, 460 MB) and Mac Pro Flagship (1.7B, 1.16 GB) — reaching 5.79% real-speech ASCEND code-switched CER and 75/75 (100%) Deliver-75 action accuracy.",
+  "hero.lead": "Chime is a 100% offline neural Chinese Pinyin IME for Apple Silicon written in Rust and Swift 6. Our 139.6 MB BI-12L SOUP-50 + SNLM backbone (13.1 ms/keystroke p50) reaches 94.06% solo blind holdout and 94.55% (MRR 0.9560) with our 481 MB 14B-BI-16L Tier-2, plus offline AirDrop .chimesync lexicon sync across Mac and iPhone.",
   "hero.dlPkg": "Download macOS Installer (.pkg)",
   "hero.dlZip": "Portable Chime.app (.zip)",
   "hero.dlZipSub": "Unzip into ~/Library/Input Methods",
   "m.holdout": "Pinyin Solo / +481MB T2 Holdout",
-  "m.voiceCer": "Deliver-75 Acc / Pro 1.7B ASCEND CER",
-  "m.speedup": "Keystroke p50 / Offline Voice RTF",
+  "m.holdoutTop1": "Blind Holdout Top-1 / Tier-2 Top-1",
+  "m.speedup": "Keystroke p50 / Tier-2 p50",
   "m.net": "Network & Telemetry",
   "demo.winTitle": "Interactive Candidate Bar, EAGLE Ghost Tab & Smart Punctuation",
   "demo.reset": "Reset Demo",
-  "arch.eyebrow": "BI-12L SNLM Pinyin · EAGLE-1L Ghost Tab · <500 MB Tier-2 · Dual-Tier Offline Voice",
-  "arch.title": "Dual-Engine On-Device Neural Pinyin & Dual-Tier Offline Bilingual Voice",
-  "arch.desc": "On the keyboard path, Born-Again + online Qwen3-14B-Base model soup (SOUP-50) and native Self-Normalizing LM Head (SNLM) compress Tier-1 to 12 layers (139.6 MB) with offline .chimesync Mac ↔ iPhone sync. On the voice path, choose between Wave 15 0.6B (460 MB) and Mac Pro 1.7B (1.16 GB) same-model two-pass engines with automatic model syncing.",
+  "arch.eyebrow": "BI-12L SNLM Pinyin · EAGLE-1L Ghost Tab · <500 MB Tier-2",
+  "arch.title": "On-Device Neural Pinyin Architecture",
+  "arch.desc": "Born-Again + online Qwen3-14B-Base model soup (SOUP-50) and native Self-Normalizing LM Head (SNLM) compress Tier-1 to 12 layers (139.6 MB) with offline .chimesync Mac ↔ iPhone sync.",
   "arch.c1Title": "12-Layer SNLM Sparse Gather: -26.6% Size, ~30% Faster",
   "arch.c1Body": "Native Rust Metal SNLM gathers only the M legal Pinyin-trie candidate rows from embed_tokens, skipping the full 36,864 lm_head matmul and logsumexp — delivering 13.1 ms/keystroke p50 and 94.06% solo blind holdout with dynamic personal entities and mixed Jianpin.",
   "arch.c2Title": "Zero-Blocking EAGLE-1L Ghost Tab (8.3 MB) & SmartPunct (1.1 MB)",
   "arch.c2Body": "Runs asynchronously at lowest priority off the shared 12L hidden state (instantly preempted on new keystrokes), surfacing calibrated phrase continuations and post-commit punctuation (? / ! / 。 / ，) via Tab with independent Settings toggles.",
   "arch.c3Title": "481 MB 14B-BI-16L 4-bit QAT Beats 2.27 GB 4B",
   "arch.c3Body": "Distilled from Qwen3-14B-Base with Group-64 4-bit QAT (0.0049 nats quant gap) and calibrated defaults (margin=2.2, alpha=0.45), escalating only 14.5% of sentences to reach 94.55% blind holdout (MRR 0.9560, p50 93.4 ms) with 5-min idle auto-unload.",
-  "arch.c4Title": "Dual-Tier Same-Model Voice: 75/75 Deliver & 2–3x Lower Code-Switch Error",
-  "arch.c4Body": "Default Wave 15 Standard (0.6B, 460 MB) is distilled from Pro 1.7B with Joint Encoder-Decoder QAT, slashing real-speech ASCEND CER 2.1x to 8.10%; optional Mac Pro 1.7B (1.16 GB) reaches 4.71% FLEURS and 5.79% ASCEND — both with 75/75 Deliver-75, lifetime Phonetic RAG, and pluggable MLX LoRA.",
-  "bench.eyebrow": "Strict Zero-Leakage Official Benchmarks (22,328 Pinyin + Full Voice Ablation Matrix)",
-  "bench.title": "End-to-End Accuracy Progression (v0.10.0 → v0.28.0 · Keyboard, iOS ANE & Dual-Tier Voice)",
-  "bench.desc": "Keyboard suites span 22,328 prompts including two strictly blind holdouts (1,010 curated + 10,000 open-domain); voice suites span FLEURS, real-speech ASCEND code-switching, Bilingual-Tech-30, Deliver-75, and W12-Grad24.",
-  "packs.eyebrow": "Prebuilt .imepack, Tier-2 & Dual-Tier Voice Hub",
-  "packs.title": "Official 12L SNLM Cartridges, <500 MB Tier-2 & Dual-Tier Voice Packs",
-  "packs.desc": "Install or switch cartridges and offline voice tiers with 1 click inside Settings (SHA-256 verified, and auto-updated on app upgrades), or download bundles locally with zero restart.",
+  "bench.eyebrow": "Strict Zero-Leakage Official Benchmarks (22,328 Prompts)",
+  "bench.title": "End-to-End Accuracy Progression (v0.10.0 → v0.28.0 · Keyboard Pinyin)",
+  "bench.desc": "Five official suites span 22,328 prompts including two strictly blind holdouts (1,010 curated + 10,000 open-domain).",
+  "packs.eyebrow": "Prebuilt .imepack & Tier-2 Hub",
+  "packs.title": "Official 12L SNLM Cartridges & <500 MB Tier-2",
+  "packs.desc": "Install or switch cartridges with 1 click inside Settings (SHA-256 verified, and auto-updated on app upgrades), or download bundles locally with zero restart.",
   "p1.sub": "Classical Poetry, Ci, Prose & Idioms Full Collection",
   "p1.body": "Includes Tang/Song poetry, Shijing, Chuci, Four Books, classic prose masterpieces, 30K idioms, and 14K allegorical sayings, paired with 231,593 stateful Tab verse continuation chains and a 12L SNLM-anchored Rank-8 classical Chinese LoRA (4.14 MB).",
   "p2.sub": "Systems Programming, AI & Cloud-Native Bilingual Pack",
   "p2.body": "Tuned for daily engineering workflows across Rust, Swift 6, Apple Silicon, MLX, Kubernetes, and distributed systems — preserving exact casing (macOS, GitHub, PostgreSQL) with a 12L SNLM-anchored Rank-8 developer LoRA (4.14 MB) auto-activated in terminals and IDEs.",
   "p3.sub": "14B-Distilled BI-16L 4-bit QAT Compact Reranker",
   "p3.body": "Distilled online from Qwen3-14B-Base with Group-64 4-bit QAT (0.0049 nats quant gap) into just 481 MB — surpassing 2.27 GB 4B at 94.55% blind holdout (96.10% dev_suite). Unzip and select in Settings → Lexicon & AI → Tier-2; auto-unloads after 5 min idle.",
-  "p4.sub": "Default Tier · Lossless 51.6K Vocab Shrink (486 MB) & 100% Punctuation",
-  "p4.body": "Battle-tested Wave 10 Joint Encoder-Decoder QAT (a8e8d4-g64) with lossless 51.6K bilingual vocabulary compaction (486 MB, ~10% faster Metal logits): 100% punctuation stability, 0.85% biased bilingual tech CER, automatic PR #33 ITN, false-start rollback, and 0/10 silence echo.",
-  "p5.sub": "Optional Mac Pro Tier · True 3-Bit QAT + 51.6K Vocab (853 MB, -27% Smaller & Faster)",
-  "p5.body": "Full 28-layer Qwen3-ASR-1.7B S2.2 with true Group-64 3-bit Decoder STE QAT + lossless 51.6K vocab shrink (853 MB vs 1.16 GB, 4.4% faster on Apple Silicon Metal than 4-bit): 5.02% FLEURS CER, 100% punctuation on FLEURS & ASCEND, 0% CJK space leak, 75/75 Deliver-75, 0/18 false rewrites, and native short-English tech recognition.",
   "packs.dlClassics": "Download classics-poetry.imepack.zip",
   "packs.dlTech": "Download tech-developer.imepack.zip",
   "packs.dlTier2": "Download chime-tier2-bi16l-14b-e4l4.zip",
-  "packs.dlVoice": "Download Standard Voice Pack (486 MB)",
-  "packs.dlVoicePro": "Download Mac Pro 1.7B Pack (853 MB)",
   "diy.eyebrow": "Bring Your Own Private LoRA",
   "diy.title": "Train a Strictly Private Personal Style Pack from Your Own Notes",
   "diy.desc": "Everyone writes with a distinct vocabulary. Chime ships with a local privacy scrubber (stripping API keys, emails, phone numbers, and private URLs) so you can train a 12L SNLM-anchored Rank-8 private_pack cartridge from your Markdown notes and mount it solely on your Mac.",
@@ -336,44 +328,6 @@ fetch("releases-manifest.json?ts=" + Date.now())
     if (manifest.tech_sha256) {
       document.getElementById("sha-tech").textContent = manifest.tech_sha256.slice(0, 16) + "…";
       document.getElementById("sha-tech").title = manifest.tech_sha256;
-    }
-    if (manifest.voice_pack_url) {
-      const dv = document.getElementById("dl-voice");
-      if (dv) dv.href = manifest.voice_pack_url;
-    }
-    if (manifest.voice_model_version || manifest.voice_pack_bytes) {
-      const vv = document.getElementById("ver-voice");
-      if (vv) {
-        const vStr = manifest.voice_model_version ? "v" + manifest.voice_model_version.replace(/^v/, "") : "";
-        const mbStr = manifest.voice_pack_bytes ? `${Math.round(manifest.voice_pack_bytes / (1024 * 1024))} MB` : "556 MB";
-        vv.textContent = vStr ? `${vStr} · ${mbStr}` : mbStr;
-      }
-    }
-    if (manifest.voice_pack_sha256) {
-      const sv = document.getElementById("sha-voice");
-      if (sv) {
-        sv.textContent = manifest.voice_pack_sha256.slice(0, 16) + "…";
-        sv.title = manifest.voice_pack_sha256;
-      }
-    }
-    if (manifest.voice_pro_pack_url) {
-      const dvp = document.getElementById("dl-voice-pro");
-      if (dvp) dvp.href = manifest.voice_pro_pack_url;
-    }
-    if (manifest.voice_model_version || manifest.voice_pro_pack_bytes) {
-      const vvp = document.getElementById("ver-voice-pro");
-      if (vvp) {
-        const vStr = manifest.voice_model_version ? "v" + manifest.voice_model_version.replace(/^v/, "") : "";
-        const gbStr = manifest.voice_pro_pack_bytes ? `${(manifest.voice_pro_pack_bytes / (1024 * 1024 * 1024)).toFixed(2)} GB` : "1.16 GB";
-        vvp.textContent = vStr ? `${vStr} · ${gbStr}` : gbStr;
-      }
-    }
-    if (manifest.voice_pro_pack_sha256) {
-      const svp = document.getElementById("sha-voice-pro");
-      if (svp) {
-        svp.textContent = manifest.voice_pro_pack_sha256.slice(0, 16) + "…";
-        svp.title = manifest.voice_pro_pack_sha256;
-      }
     }
   })
   .catch(() => {});

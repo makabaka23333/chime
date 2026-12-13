@@ -42,8 +42,6 @@
     <false/>
     <key>NSHighResolutionCapable</key>
     <true/>
-    <key>NSMicrophoneUsageDescription</key>
-    <string>Chime 仅在你主动开启离线语音输入并按住语音快捷键时使用麦克风进行 100% 本地语音识别，音频绝不上传或落盘。</string>
     <key>TICapsLockLanguageSwitchCapable</key>
     <true/>
     <key>InputMethodConnectionName</key>

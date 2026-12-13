@@ -272,22 +272,11 @@ enum ChimeBootstrap {
     private static var wakeObserver: NSObjectProtocol?
 
     static func run() {
-        // Swift binaries do not inherit Rust's default `SIGPIPE -> SIG_IGN`. Without this,
-        // writing to a freshly exited `--voice-worker` stdin pipe kills the entire IME daemon
-        // silently with `exitStatus(13)` (`SIGPIPE`) and zero `.ips` crash report!
+        // Swift binaries do not inherit Rust's default `SIGPIPE -> SIG_IGN`; ignore broken pipes
+        // so a dead IPC consumer cannot kill the IME daemon with `exitStatus(13)`.
         signal(SIGPIPE, SIG_IGN)
 
         let args = CommandLine.arguments
-        // Isolated offline MLX voice worker subprocess: never initialize NSApplication or IMKServer.
-        if args.contains("--voice-worker") {
-            let status = chime_voice_worker_main(120)
-            exit(status)
-        }
-        // Isolated offline MLX selection-rewrite worker subprocess (`DES-370 §2.1`).
-        if args.contains("--rewrite-worker") {
-            let status = chime_rewrite_worker_main()
-            exit(status)
-        }
         if let regIdx = args.firstIndex(of: "--reregister") {
             let targetPath = (regIdx + 1 < args.count) ? args[regIdx + 1] : Bundle.main.bundleURL.path
             let url = URL(fileURLWithPath: targetPath, isDirectory: true)
@@ -300,38 +289,11 @@ enum ChimeBootstrap {
             _ = ChimeInputSourceRegistrar.registerBlockingCLI(bundleURL: url, selectMode: true)
             exit(0)
         }
-        if args.contains("--voice-start") {
-            DistributedNotificationCenter.default().postNotificationName(
-                ChimeVoiceController.ipcStartNotification,
-                object: nil,
-                userInfo: nil,
-                deliverImmediately: true
-            )
-            exit(0)
-        }
-        if args.contains("--voice-stop") {
-            DistributedNotificationCenter.default().postNotificationName(
-                ChimeVoiceController.ipcStopNotification,
-                object: nil,
-                userInfo: nil,
-                deliverImmediately: true
-            )
-            exit(0)
-        }
-        if args.contains("--voice-cancel") {
-            DistributedNotificationCenter.default().postNotificationName(
-                ChimeVoiceController.ipcCancelNotification,
-                object: nil,
-                userInfo: nil,
-                deliverImmediately: true
-            )
-            exit(0)
-        }
         // Refuse unrecognized `--*` CLI flags so ad-hoc CLI invocations (e.g. `Chime --help`)
         // never spawn a duplicate IMKServer and clobber the live XPC endpoint (`clade:PM-14`).
         let knownFlags: Set<String> = ["--activate-on-install"]
         if args.dropFirst().contains(where: { $0.hasPrefix("--") && !knownFlags.contains($0) }) {
-            fputs("Chime is a macOS InputMethodKit daemon. Supported flags: --register, --reregister, --activate-on-install, --voice-worker, --rewrite-worker, --voice-start, --voice-stop, --voice-cancel\n", stderr)
+            fputs("Chime is a macOS InputMethodKit daemon. Supported flags: --register, --reregister, --activate-on-install\n", stderr)
             exit(2)
         }
 
@@ -362,13 +324,6 @@ enum ChimeBootstrap {
         ChimeInputSourceRegistrar.scheduleDaemonRegistration(tryAutoEnable: tryAutoEnable)
         ChimeUpdateManager.shared.startBackgroundScheduler()
         CloudSyncManager.shared.startPeriodicSyncIfEnabled()
-        // Eagerly initialize RewriteManager on daemon startup so newly published Rewrite LoRA
-        // overlays (`LoRA v5/v6+`) sync automatically in the background after app upgrades without
-        // requiring the user to open Settings first.
-        _ = RewriteManager.shared
-        // Eagerly initialize ChimeVoiceController so local IPC triggers (`--voice-start` /
-        // `--voice-stop` / `--voice-cancel`, #36) are live immediately after daemon login.
-        _ = ChimeVoiceController.shared
 
         let wsCenter = NSWorkspace.shared.notificationCenter
         sleepObserver = wsCenter.addObserver(
@@ -377,9 +332,6 @@ enum ChimeBootstrap {
             queue: .main
         ) { _ in
             MainActor.assumeIsolated {
-                ChimeVoiceController.shared.shutdownWorker()
-                RewriteManager.shared.shutdownWorker()
-                RewritePreviewPanel.shared.dismiss()
                 CandidatePanel.shared.hide()
                 StatusToastPanel.shared.hide()
             }

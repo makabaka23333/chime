@@ -1,11 +1,9 @@
 //! Shared 1-layer / multi-layer (`EAGLE-3 2L`) speculative draft head on Apple Silicon MLX.
 //!
-//! Used by both:
-//! - `chime-neural` (`EagleGhostHead`: 1L & v0.24 2L Ghost-Tab phrase continuation), and
-//! - `chime-voice` (`EagleVoiceDrafter`: 1L & v0.24 2L `2.744 tok/verify` lossless speculative Pass
-//!   1 / Pass 2 drafting).
+//! Used by `chime-neural` (`EagleGhostHead`: 1L & v0.24 2L Ghost-Tab phrase continuation).
 //!
-//! Tensor layout matches `tools/train_asr_eagle_draft.py::EagleASRDraftLayer::export_bundle`
+//! Tensor layout matches `tools/train_keyboard_eagle_draft.py::EagleASRDraftLayer::export_bundle`
+//!
 //! (`eagle.fc`, `eagle.{input_norm,q_proj,...}`, optional `eagle.extra_layers.{i}.*`, and
 //! `eagle.out_norm.weight`), with fused `qkv_proj` + `gate_up_proj`, single batched `eval_batch`,
 //! and incremental per-layer [`ChunkedKvCache`] with O(1) truncation on verification divergence.

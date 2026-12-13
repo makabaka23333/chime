@@ -1,8 +1,8 @@
-//! Shared Apple Silicon `MLX` Metal primitives reused across `chime-neural` and `chime-voice`.
+//! Shared Apple Silicon `MLX` Metal primitives used by `chime-neural`.
 //!
 //! Centralizes fused dense/quantized [`Linear`] projections (`QKV` / `GateUp`), tied [`Embedding`]
 //! lookup + projection, pre-allocated [`ChunkedKvCache`], and `mlx.metallib` discovery so both the
-//! Pinyin and Voice engines share one zero-duplication, batched-eval Metal kernel layer.
+//! The Pinyin engine uses one zero-duplication, batched-eval Metal kernel layer.
 
 mod bpe;
 mod eagle;

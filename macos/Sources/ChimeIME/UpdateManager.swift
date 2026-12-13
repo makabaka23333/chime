@@ -23,40 +23,6 @@ public struct ChimeReleaseManifest: Codable, Sendable, Equatable {
     public let packs_version: String?
     /// GitHub Release tag hosting the official `.imepack.zip` archives (defaults to `v<version>` on legacy manifests).
     public let packs_release_tag: String?
-    /// Independent semantic version for the optional offline MLX voice model pack.
-    public let voice_model_version: String?
-    /// Optional direct HTTPS URL for the official self-quantized MLX offline voice model pack.
-    public let voice_pack_url: String?
-    /// Optional SHA-256 checksum for the official voice pack archive.
-    public let voice_pack_sha256: String?
-    /// Optional byte size for the official voice pack archive.
-    public let voice_pack_bytes: UInt64?
-    /// Optional direct HTTPS URL for the flagship Pro 1.7B MLX offline voice model pack (macOS).
-    public let voice_pro_pack_url: String?
-    /// Optional SHA-256 checksum for the flagship Pro 1.7B voice pack archive.
-    public let voice_pro_pack_sha256: String?
-    /// Optional byte size for the flagship Pro 1.7B voice pack archive.
-    public let voice_pro_pack_bytes: UInt64?
-    /// Optional independent version & archive metadata for the non-autoregressive Bidirectional
-    /// Edit-Tagging Pass 2 pack (`voice-models/edit_tagger/`).
-    public let voice_edit_tagger_version: String?
-    public let voice_edit_tagger_url: String?
-    public let voice_edit_tagger_sha256: String?
-    public let voice_edit_tagger_bytes: UInt64?
-    /// Optional lightweight (`~2.8 MB`) Audio-Encoder-Only Rank-24 LoRA overlay for the legacy
-    /// 3-bit Pro 1.7B voice pack (`adapters/acoustic_enc_r24.{safetensors,json}`).
-    public let voice_pro_lora_version: String?
-    public let voice_pro_lora_url: String?
-    public let voice_pro_lora_sha256: String?
-    public let voice_pro_lora_bytes: UInt64?
-    /// Optional lightweight (`~4.4 MB`) Dual-Locus Bilingual Acoustic & Context-Following LoRA
-    /// overlay for the full-vocab 4-bit `a8e4d4` Pro 1.7B voice pack
-    /// (`adapters/acoustic_enc_a8e4d4_r24.{safetensors,json}`).
-    public let voice_pro_a8e4d4_lora_version: String?
-    public let voice_pro_a8e4d4_lora_url: String?
-    public let voice_pro_a8e4d4_lora_sha256: String?
-    public let voice_pro_a8e4d4_lora_bytes: UInt64?
-
     public var effectivePacksVersion: String {
         if let v = packs_version, !v.isEmpty { return v }
         return version
@@ -72,8 +38,6 @@ public struct ChimeReleaseManifest: Codable, Sendable, Equatable {
         return "0.17.1"
     }
 
-    public var effectiveVoiceModelVersion: String {
-        if let v = voice_model_version, !v.isEmpty { return v }
         return "0.19.0"
     }
 }
@@ -283,9 +247,9 @@ public final class ChimeUpdateManager: ObservableObject {
             if userInitiated {
                 statusMessage = "当前已是最新版本（v\(currentVersion)）。"
             }
-            // Automatically hot-update any installed official `.imepack` cartridge, base neural
-            // model, or already-installed offline voice pack whose version lags the active release
-            // so users never have to manually click a second model-update button after upgrading.
+            // Automatically hot-update any installed official `.imepack` cartridge or base neural
+            // model whose version lags the active release so users never have to manually click a
+            // second model-update button after upgrading.
             await autoUpdateOutdatedOfficialPacks(manifest: manifest)
             autoUpdateOutdatedInstalledModels(manifest: manifest)
         }
@@ -294,14 +258,6 @@ public final class ChimeUpdateManager: ObservableObject {
     private func autoUpdateOutdatedInstalledModels(manifest: ChimeReleaseManifest) {
         if availableBaseModelUpdate != nil, !isUpdatingBaseModel {
             installOrUpdateBaseModel()
-        }
-        let voiceMgr = VoiceModelManager.shared
-        voiceMgr.refresh()
-        if let remoteVoiceVer = voiceMgr.availableUpdateVersion(manifest: manifest),
-           voiceMgr.progressMessage == nil
-        {
-            statusMessage = "正在后台自动升级离线语音模型至 v\(remoteVoiceVer)…"
-            voiceMgr.downloadOfficialPack()
         }
     }
 

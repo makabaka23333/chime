@@ -10,15 +10,14 @@
 [![Paper](https://img.shields.io/badge/Paper-PDF%20Preprint-be123c)](https://tyrchen.github.io/chime/chime-paper.pdf)
 [![License](https://img.shields.io/badge/License-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
 
-**Chime** is a 100% offline, zero-telemetry neural Chinese Pinyin IME and offline bilingual voice dictation engine for **macOS 14+ on Apple Silicon**, written in **Rust**, **MLX Metal**, and **Swift 6**.
+**Chime** is a 100% offline, zero-telemetry neural Chinese Pinyin IME for **macOS 14+ on Apple Silicon**, written in **Rust**, **MLX Metal**, and **Swift 6**.
 
-In **`v0.26.1`**, Chime adds **zero-truncation exhaustive single-character paging** (all 5,714 frequency-ranked core chars + 20,992 Unicode CJK ideographs reachable page-by-page), bundles a **`78 KB` realistic Mac-mic Causal Neural VAD v2**, adds **6 subtle macOS Light/Dark candidate color themes**, and refines default keyboard ergonomics (`ue ↔ ve` enabled by default, classic fuzzy Pinyin off by default on fresh installs — lifting wild `tail500` Top-1 by **`+1.40%`** for free):
+In **`v0.26.1`**, Chime adds **zero-truncation exhaustive single-character paging** (all 5,714 frequency-ranked core chars + 20,992 Unicode CJK ideographs reachable page-by-page), adds **6 subtle macOS Light/Dark candidate color themes**, and refines default keyboard ergonomics (`ue ↔ ve` enabled by default, classic fuzzy Pinyin off by default on fresh installs — lifting wild `tail500` Top-1 by **`+1.40%`** for free):
 - **Neural Pinyin Engine & Subtle Themes**: Adds **6 low-saturation candidate bar themes** (System, Mist Blue, Celadon, Rice Paper, Sakura Mist, Ink Slate — adaptive Light/Dark with live Settings preview); enables zero-penalty **`ue ↔ ve`** orthography (`lue`/`lve → 略`, `lueguo`/`lveguo → 略过`, `nuedai`/`nvedai → 虐待`) by default and disables all 11 classic fuzzy Pinyin pairs on fresh installs (toggleable in Settings), lifting solo `SOUP-50` on wild `tail500` to **`73.40% (+1.40%)`**. Built on our **`139.6 MB` BI-12L `SOUP-50 + SNLM`** backbone with direct `Route A` personal-entity spans, mixed Jianpin (`kyi → 可以`), `< 0.8 ms` `mmap` lattice feedback, `8.3 MB` `EAGLE-1L` Ghost Tab, `1.1 MB` `SmartPunctHead`, and `.chimesync` AirDrop lexicon sync.
-- **Dual-Tier Offline Bilingual Voice + `< 4 ms` `BidirEditTagger` + Bundled `78 KB` Causal Neural VAD v2**: Switch between two 100% local MLX Metal acoustic tiers (`v0.23.0` Standard `486 MB` / `Mac Pro 1.7B` `853 MB`) paired with our `< 4 ms` zero-hallucination `BidirEditTagger` Pass 2 (`v0.25.0`, `74 MB` — **upgrading to `v0.26.0` requires zero acoustic or edit-tagger re-download**), now enhanced with a bundled **`78 KB` realistic Mac-mic Causal Neural VAD v2** running 100% on CPU (`1.4–8.6 ms`, zero Metal contention) to strip dead air while preserving `180 ms` safety margins and `>= 8s` streaming encoder caches with **100% bit-exact transcripts**.
 
 - **Website & Interactive Live Demo**: [https://tyrchen.github.io/chime/](https://tyrchen.github.io/chime/)
 - **Research Paper (PDF)**: [*Chime: High-Accuracy On-Device Neural Pinyin Input via Bayesian Beam Search, Self-Normalizing 12-Layer Distillation, and Sub-500 MB Two-Tier Reranking*](https://tyrchen.github.io/chime/chime-paper.pdf) ([Typst sources in `paper/`](paper/))
-- **Latest macOS Installer, Edit-Tagger, Dual Voice Packs & Cartridges (`v0.26.1`)**: [GitHub Releases](https://github.com/tyrchen/chime/releases/latest)
+- **Latest macOS Installer & Cartridges (`v0.26.1`)**: [GitHub Releases](https://github.com/tyrchen/chime/releases/latest)
 
 ---
 
@@ -28,19 +27,16 @@ Requires **macOS 14.0 (Sonoma) / macOS 15 (Sequoia) / macOS 26 (Tahoe) or newer*
 
 | Artifact | Direct Download | Size | Notes |
 | :--- | :--- | ---: | :--- |
-| **macOS Full Installer (`.pkg`)** | [**`Chime-v0.26.1-macos-arm64.pkg`**](https://github.com/tyrchen/chime/releases/latest/download/Chime-macos-arm64.pkg) | `163 MB` | Bundles `139.6 MB` BI-12L SNLM + `8.3 MB` EAGLE-1L + `1.1 MB` SmartPunct + `78 KB` Causal Neural VAD v2 (`macOS 14.0+` compatible Metal library); installs to `~/Library/Input Methods/Chime.app` for **passwordless `17 MB` slim future updates and automatic model syncing** |
+| **macOS Full Installer (`.pkg`)** | [**`Chime-v0.26.1-macos-arm64.pkg`**](https://github.com/tyrchen/chime/releases/latest/download/Chime-macos-arm64.pkg) | `163 MB` | Bundles `139.6 MB` BI-12L SNLM + `8.3 MB` EAGLE-1L + `1.1 MB` SmartPunct; installs to `~/Library/Input Methods/Chime.app` for **passwordless `17 MB` slim future updates and automatic model syncing** |
 | **Portable App Bundle (`.zip`)** | [**`Chime-v0.26.1-macos-arm64.zip`**](https://github.com/tyrchen/chime/releases/latest/download/Chime-macos-arm64.zip) | `163 MB` | Unzip, drag `Chime.app` into `~/Library/Input Methods/`, and open once |
-| **Bidirectional Voice Edit-Tagger (`v0.25.0`)** | [**`chime-voice-edit-tagger-v0.25.0.zip`**](https://github.com/tyrchen/chime/releases/download/v0.25.0/chime-voice-edit-tagger-v0.25.0.zip) | `74 MB` | 6-layer bidirectional `Qwen3-0.6B` 51K lossless-vocab `BF16 + 4-bit MLX` Pass 2 tagger (`2–5 ms`, mathematically zero hallucination/truncation); 1-click install in **Settings → Voice Input** |
-| **Standard Voice Pack (`0.6B`, Default)** | [**`chime-voice-qwen3-asr-0.6b-a4e8d4-g64.zip`**](https://github.com/tyrchen/chime/releases/download/v0.23.0/chime-voice-qwen3-asr-0.6b-a4e8d4-g64.zip) | `486 MB` | Default tier: `Wave 10` Joint QAT (`a8e8d4-g64`), 100% punctuation stability, **`0.85%`** biased bilingual tech CER, automatic `PR #33` ITN & false-start rollback, `0/10` silence echo; 1-click install in **Settings → Voice Input** |
-| **Mac Pro Voice Pack (`1.7B`, Optional)** | [**`chime-voice-pro-1.7b-a4e8d4-g64.zip`**](https://github.com/tyrchen/chime/releases/download/v0.23.0/chime-voice-pro-1.7b-a4e8d4-g64.zip) | `853 MB` | Mac large tier: `Qwen3-ASR-1.7B` Joint QAT (`a4e8d4-g64`), **`4.71%`** `FLEURS`, **`5.79%`** `ASCEND`, **`75/75 (100%)`** `Deliver-75`; 1-click toggle in **Settings → Voice Input** |
 | **Classical Poetry & Guwen Pack** | [**`classics-poetry.imepack.zip`**](https://github.com/tyrchen/chime/releases/download/v0.17.1/classics-poetry.imepack.zip) | `15 MB` | `266,816` classical entries + `231,593` `Tab` chains + 12L SNLM-anchored Rank-8 LoRA (`4.14 MB`) |
 | **Developer Bilingual Pack** | [**`tech-developer.imepack.zip`**](https://github.com/tyrchen/chime/releases/download/v0.17.1/tech-developer.imepack.zip) | `3.8 MB` | Systems/AI/Cloud bilingual lexicon + exact casing + 12L SNLM-anchored Rank-8 LoRA (`4.14 MB`) |
 | **Optional `< 500 MB` Tier-2** | [**`chime-tier2-bi16l-14b-e4l4.zip`**](https://github.com/tyrchen/chime/releases/download/v0.17.1/chime-tier2-bi16l-14b-e4l4.zip) | `481 MB` | `Qwen3-14B-Base` distilled BI-16L 4-bit QAT (`0.0049 nats` quant gap) — **`94.55%`** blind holdout, auto-unloads after 5 min idle |
-| **SHA-256 Checksums** | [**`SHA256SUMS.txt`**](https://github.com/tyrchen/chime/releases/latest/download/SHA256SUMS.txt) | `1 KB` | Release integrity checksums across installers, edit-tagger, dual voice packs, cartridges, and Tier-2 |
+| **SHA-256 Checksums** | [**`SHA256SUMS.txt`**](https://github.com/tyrchen/chime/releases/latest/download/SHA256SUMS.txt) | `1 KB` | Release integrity checksums across installers, cartridges, and Tier-2 |
 
-> **Apple Notarized + Passwordless Slim Upgrades + Dual-Tier Automatic Model Sync (`v0.26.0`)**:
+> **Apple Notarized + Passwordless Slim Upgrades (`v0.26.0`)**:
 > - Both `.pkg` and `.zip` are signed with **Apple Developer ID (Hardened Runtime + Secure Timestamp), notarized by Apple Notary Service, and offline-stapled**, paired with a built-in zero-telemetry updater (`SHA-256` + `Developer ID` verification, toggleable in Settings).
-> - Subsequent upgrades download only a **`16 MB` slim app bundle** silently without password prompts; if newer base or voice model versions are published in `releases-manifest.json`, already-installed models are **automatically SHA-256 verified and updated in the background**.
+> - Subsequent upgrades download only a **`16 MB` slim app bundle** silently without password prompts; if newer base model versions are published in `releases-manifest.json`, already-installed models are **automatically SHA-256 verified and updated in the background**.
 
 ### Installing `.imepack` Cartridges
 
@@ -116,24 +112,6 @@ Keystrokes + Sliding 96-Char Context + Host Bundle ID
 | **`v0.18.0–v0.22.0` · Dynamic Entities + Route-A Mixed Jianpin + `.chimesync` Sync (Solo)** | **`139.6 MB`** | **`95.0%+`** | **`95.31%`** (`MRR 0.9707`) | **`94.06%`** (**`MRR 0.9530`**, `code_switch +5.08%`) | — | **`82.07%`** (`Hit@5 91.25%`) |
 | **`v0.18.0–v0.22.0` · + Optional `<500 MB` `14B-BI-16L` Tier-2 (14.5%)** | **`139.6 MB` (+481 MB)** | **`96.7%+`** | **`96.10%`** (`MRR 0.9746`) | **`94.55%`** (**New Record · `MRR 0.9560`**) | — | — |
 
-### Offline Bilingual Voice ASR & Chime Deliver Protocol v1 Progression (`v0.19.0 → v0.22.0` · Wave 5 → Wave 15 / Pro 1.7B)
-
-| Release & Model (`120K`-Vocab `Qwen3-ASR`) | Size | `FLEURS` CER ↓ | `ASCEND` Real CS ↓ | Biased Tech / Grad | `Deliver-75` (`Act` / `FR` / `Sil`) |
-| :--- | ---: | ---: | ---: | ---: | ---: |
-| Base · Original `Qwen3-ASR-0.6B` PTQ (`a4e8d4`) | `470 MB` | `5.11%` | — | — | — |
-| `v0.19.0` · Wave 6 Anti-Echo QAT (`a4e8d4`) | `470 MB` | `4.81%` | — | `4.03%` / `85.3%` | `11.89%` (`74/75` · `1/18` · `0/10`) |
-| `v0.19.5` · Wave 7 `Act-4×` QAT (`a4e8d4`) | `470 MB` | `4.65%` | — | `4.50%` / `85.3%` | `8.53%` (`75/75` · `0/18` · `0/10`) |
-| `v0.20.0` · Wave 8 TechAudio QAT (`a8e8d4`) | `559 MB` | `4.50%` | — | `2.48%` / `96.0%` | `7.63%` (`75/75` · `0/18` · `0/10`) |
-| Wave 9 · Joint Enc-Dec QAT (`a4e8d4` / `a8e8d4`, `12×` smaller gap) | `470 / 559 MB` | `4.79% / 4.86%` | — | `1.32%` / **`100%`** | `7.78%` (`75/75` · `0/18` · `0/10`) |
-| `v0.21.0` · Wave 10 Joint Enc-Dec QAT + Modes H–M2 (`a8e8d4`) | `486 MB` | `4.81%` | — | **`0.85%` / `98.7%`** | `8.48%` (`74/75` · `0/18` · `0/10`) |
-| **`v0.22.0` · Wave 15 Standard `0.6B` (Pro-1.7B KD + Joint QAT `a4e8d4`)** | **`460 MB (.zip)`** | **`5.30%`** | **`8.10%`** (`-2.1×`) | `W12-Grad 23/24` | **`5.58%`** (**`75/75`** · **`0/18`** · **`0/10`**) |
-| **`v0.22.0` · Mac Pro Flagship `1.7B` (S2 Joint QAT `a4e8d4`)** | **`853 MB (.zip)`** | **`4.71%`** | **`5.79%`** (`-3.0×`) | `W12-Grad 24/24` | **`5.04%`** (**`75/75`** · **`0/18`** · **`0/10`**) |
-
-- **`v0.22.0` Highlights (Apple Silicon Metal)**:
-  - **Dual-Tier Offline Voice (`460 MB` Standard vs `853 MB` Mac Pro)**: Switch between tiers in **Settings → Voice Input**. `Wave 15 0.6B` shrinks `-90 MB` vs `v0.21` (`550 → 460 MB`) while cutting real human Mandarin-English code-switched (`ASCEND`) CER **2.1×** (`17.22% → 8.10%`) with **`75/75 (100%)`** `Deliver-75` accuracy and **`5.58%`** Deliver CER. Optional **`Mac Pro 1.7B`** reaches `4.71%` `FLEURS`, `5.79%` `ASCEND`, and `5.04%` Deliver CER (`24/24` graduation).
-  - **AirDrop `.chimesync` Personal Lexicon Sync**: Export/import an idempotent snapshot of personal unigrams, bigrams, app affinities, and negative feedback from macOS Settings to sync directly to Chime on iPhone over AirDrop — 100% offline.
-  - **Keyboard Pinyin + Cross-Modal Closed Loop**: Maintains **`94.06%`** solo / **`94.55%`** Two-Tier blind holdout (`MRR 0.9560`) while automatically feeding keyboard corrections of voice homophones back into lifetime Phonetic RAG memory.
-
 ---
 
 ## Train an Air-Gapped Private Personal Style `.imepack`
@@ -183,8 +161,7 @@ rm -rf /tmp/chime_private_personal
 | `crates/lexicon` | Zero-copy `mmap` `CHIMED02` binary dictionary, $O(\log C)$ FNV-1a verse continuations, `.scel`/`.bdict`/Rime importers, and `SQLite` (`WAL`) user habit store |
 | `crates/decoder` | Dual-track beam lattice decoder, probability-space separation, context next-verse promotion, and anti-jitter freeze window |
 | `crates/neural` | Apple Silicon Metal `mlx-rs 0.34` BI-12L `SNLM` `Qwen3` transformer, `EAGLE-1L` Ghost Tab head, `SmartPunctHead`, optional `14B-BI-16L` Tier-2, and Rank-Stacked Multi-LoRA |
-| `crates/voice` | 100% offline `Qwen3-ASR-0.6B` bilingual voice engine (two-pass Chime Deliver Protocol v1, Hysteresis VAD Min-Cut, lifetime Phonetic RAG, Cursor-Guided PLD, and hot-pluggable Dual-Path MLX LoRA) |
-| `crates/core` | 32-slot LRU session state machine, async Route A & ghost-Tab scheduler, cross-window entity memory, Viterbi-DP entity extraction, voice flight-recorder logging, and `.imepack` v2 cartridge manager |
+| `crates/core` | 32-slot LRU session state machine, async Route A & ghost-Tab scheduler, cross-window entity memory, Viterbi-DP entity extraction, and `.imepack` v2 cartridge manager |
 | `crates/ffi` | Stateless C ABI boundary bridging Rust engine and Swift 6 host |
 | `apps/cli` | `chime` CLI (`decode`, `dict-build-base`, `dict-compile`, `pack`, `corpus-export`, `eval`, and `bench` suites) |
 | `macos/` | Swift 6 `@MainActor` `InputMethodKit` app bundle (`Chime.app`), session-anchored candidate bar, `5x5` grid, verified zero-telemetry updater, and Settings UI |

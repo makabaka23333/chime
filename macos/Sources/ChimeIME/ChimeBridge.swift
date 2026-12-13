@@ -193,68 +193,6 @@ public struct ChimeFuzzyDTO: Codable, Sendable, Equatable {
     }
 }
 
-/// Offline MLX hold-to-talk voice dictation settings (`[voice]` in `config.toml`).
-public struct ChimeVoiceConfigDTO: Codable, Sendable, Equatable {
-    public var enabled: Bool
-    public var hotkey: String
-    public var live_preview: Bool
-    public var context_biasing: Bool
-    public var max_record_secs: UInt64
-    public var output_style: String
-    public var custom_fillers: String
-    public var debug_mode: Bool
-    public var allow_clipboard_fallback: Bool
-
-    public static let `default` = ChimeVoiceConfigDTO(
-        enabled: false,
-        hotkey: "right_option",
-        live_preview: true,
-        context_biasing: true,
-        max_record_secs: 600,
-        output_style: "light_clean",
-        custom_fillers: "",
-        debug_mode: false,
-        allow_clipboard_fallback: false
-    )
-
-    public init(
-        enabled: Bool = false,
-        hotkey: String = "right_option",
-        live_preview: Bool = true,
-        context_biasing: Bool = true,
-        max_record_secs: UInt64 = 600,
-        output_style: String = "light_clean",
-        custom_fillers: String = "",
-        debug_mode: Bool = false,
-        allow_clipboard_fallback: Bool = false
-    ) {
-        self.enabled = enabled
-        self.hotkey = hotkey
-        self.live_preview = live_preview
-        self.context_biasing = context_biasing
-        self.max_record_secs = max_record_secs
-        self.output_style = output_style
-        self.custom_fillers = custom_fillers
-        self.debug_mode = debug_mode
-        self.allow_clipboard_fallback = allow_clipboard_fallback
-    }
-
-    public init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        let d = Self.default
-        self.enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? d.enabled
-        self.hotkey = try c.decodeIfPresent(String.self, forKey: .hotkey) ?? d.hotkey
-        self.live_preview = try c.decodeIfPresent(Bool.self, forKey: .live_preview) ?? d.live_preview
-        self.context_biasing = try c.decodeIfPresent(Bool.self, forKey: .context_biasing) ?? d.context_biasing
-        self.max_record_secs = try c.decodeIfPresent(UInt64.self, forKey: .max_record_secs) ?? d.max_record_secs
-        self.output_style = try c.decodeIfPresent(String.self, forKey: .output_style) ?? d.output_style
-        self.custom_fillers = try c.decodeIfPresent(String.self, forKey: .custom_fillers) ?? d.custom_fillers
-        self.debug_mode = try c.decodeIfPresent(Bool.self, forKey: .debug_mode) ?? d.debug_mode
-        self.allow_clipboard_fallback = try c.decodeIfPresent(Bool.self, forKey: .allow_clipboard_fallback) ?? d.allow_clipboard_fallback
-    }
-}
-
-/// Full engine configuration mirrored for SwiftUI Settings binding.
 public struct ChimeConfigDTO: Codable, Sendable, Equatable {
     public var scheme: String
     public var fuzzy: ChimeFuzzyDTO
@@ -291,7 +229,6 @@ public struct ChimeConfigDTO: Codable, Sendable, Equatable {
     public var tier2_alpha: Double
     public var neural_ghost_tab: Bool
     public var smart_punct_ghost: Bool
-    public var voice: ChimeVoiceConfigDTO
 
     public static let `default` = ChimeConfigDTO(
         scheme: "full",
@@ -328,8 +265,7 @@ public struct ChimeConfigDTO: Codable, Sendable, Equatable {
         tier2_margin_threshold: 2.2,
         tier2_alpha: 0.45,
         neural_ghost_tab: true,
-        smart_punct_ghost: true,
-        voice: .default
+        smart_punct_ghost: true
     )
 
     public init(
@@ -367,8 +303,7 @@ public struct ChimeConfigDTO: Codable, Sendable, Equatable {
         tier2_margin_threshold: Double = 2.2,
         tier2_alpha: Double = 0.45,
         neural_ghost_tab: Bool = true,
-        smart_punct_ghost: Bool = true,
-        voice: ChimeVoiceConfigDTO = .default
+        smart_punct_ghost: Bool = true
     ) {
         self.scheme = scheme
         self.fuzzy = fuzzy
@@ -405,7 +340,6 @@ public struct ChimeConfigDTO: Codable, Sendable, Equatable {
         self.tier2_alpha = tier2_alpha
         self.neural_ghost_tab = neural_ghost_tab
         self.smart_punct_ghost = smart_punct_ghost
-        self.voice = voice
     }
 
     public init(from decoder: Decoder) throws {
@@ -445,7 +379,6 @@ public struct ChimeConfigDTO: Codable, Sendable, Equatable {
         self.tier2_alpha = try c.decodeIfPresent(Double.self, forKey: .tier2_alpha) ?? 0.45
         self.neural_ghost_tab = try c.decodeIfPresent(Bool.self, forKey: .neural_ghost_tab) ?? true
         self.smart_punct_ghost = try c.decodeIfPresent(Bool.self, forKey: .smart_punct_ghost) ?? true
-        self.voice = try c.decodeIfPresent(ChimeVoiceConfigDTO.self, forKey: .voice) ?? .default
     }
 }
 
@@ -573,7 +506,6 @@ public final class ChimeEngineBridge {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 if type == .leftMouseDown || type == .rightMouseDown {
-                    ChimeVoiceController.shared.noteMouseDown()
                     self.keyOrMouseDuringShift = true
                     if self.inlineEnglishModeGlobal, let key = self.activeControllerKey {
                         self.reset(controllerKey: key)
@@ -585,7 +517,6 @@ public final class ChimeEngineBridge {
                     self.syncMenuBarEnBadge()
                     return
                 }
-                ChimeVoiceController.shared.handleFlagsChanged(keyCode: input.keyCode, flags: input.flags)
                 if let resp = self.pollModifierToggle(
                     controllerKey: self.activeControllerKey,
                     keyCode: input.keyCode,
@@ -759,237 +690,8 @@ public final class ChimeEngineBridge {
         cachedConfig
     }
 
-    /// Snapshot of live client focus/caret signals used to verify that an editable text target
-    /// (input box, textarea, editor, or terminal) is actually focused before starting voice dictation.
-    public struct EditableVoiceTargetSnapshot: Sendable, Equatable {
-        public let clientBundleId: String
-        public let frontmostBundleId: String
-        public let ownBundleId: String
-        public let windowLevel: Int32
-        public let normalWindowLevel: Int32
-        public let hasLiveCaret: Bool
-        public let hasValidRange: Bool
-        public let ownFirstResponderEditable: Bool
-        public let axBlockedRole: String?
-
-        public init(
-            clientBundleId: String,
-            frontmostBundleId: String,
-            ownBundleId: String,
-            windowLevel: Int32,
-            normalWindowLevel: Int32,
-            hasLiveCaret: Bool,
-            hasValidRange: Bool,
-            ownFirstResponderEditable: Bool,
-            axBlockedRole: String? = nil
-        ) {
-            self.clientBundleId = clientBundleId
-            self.frontmostBundleId = frontmostBundleId
-            self.ownBundleId = ownBundleId
-            self.windowLevel = windowLevel
-            self.normalWindowLevel = normalWindowLevel
-            self.hasLiveCaret = hasLiveCaret
-            self.hasValidRange = hasValidRange
-            self.ownFirstResponderEditable = ownFirstResponderEditable
-            self.axBlockedRole = axBlockedRole
-        }
-    }
-
-    public enum EditableVoiceTargetDecision: Sendable, Equatable {
-        case allow
-        case block(reason: String)
-    }
-
-    private nonisolated static let knownTerminalBundles: Set<String> = [
-        "com.apple.Terminal",
-        "com.googlecode.iterm2",
-        "com.mitchellh.ghostty",
-        "dev.warp.Warp-Stable",
-        "dev.warp.Warp-Preview",
-        "net.kovidgoyal.kitty",
-        "org.alacritty",
-        "com.github.wez.wezterm",
-        "co.zeit.hyper",
-        "org.tabby",
-        "com.raphaelamorim.rio",
-    ]
-
-    private static let strictlyNonEditableAxRoles: Set<String> = [
-        "AXButton",
-        "AXCheckBox",
-        "AXRadioButton",
-        "AXPopUpButton",
-        "AXMenuButton",
-        "AXMenuItem",
-        "AXSlider",
-        "AXImage",
-        "AXToolbar",
-        "AXTabGroup",
-        "AXSplitGroup",
-        "AXOutline",
-        "AXTable",
-        "AXList",
-        "AXRow",
-        "AXCell",
-        "AXScrollBar",
-        "AXWindow",
-        "AXSheet",
-        "AXDrawer",
-        "AXStaticText",
-        "AXLink",
-        "AXHeading",
-        "AXIcon",
-    ]
-
-    public nonisolated static func isKnownTerminalBundle(_ bundleId: String) -> Bool {
-        knownTerminalBundles.contains(bundleId)
-    }
-
-    /// Pure decision policy determining whether hold-to-talk voice dictation should activate.
-    public nonisolated static func evaluateEditableVoiceTarget(
-        _ snap: EditableVoiceTargetSnapshot
-    ) -> EditableVoiceTargetDecision {
-        if !snap.clientBundleId.isEmpty,
-           !snap.frontmostBundleId.isEmpty,
-           snap.clientBundleId != snap.frontmostBundleId,
-           snap.windowLevel <= snap.normalWindowLevel
-        {
-            return .block(reason: "background_client:\(snap.clientBundleId)!=front:\(snap.frontmostBundleId)")
-        }
-        if !snap.ownBundleId.isEmpty,
-           snap.clientBundleId == snap.ownBundleId,
-           !snap.ownFirstResponderEditable
-        {
-            return .block(reason: "own_non_editable_window")
-        }
-        if let role = snap.axBlockedRole {
-            return .block(reason: "ax_non_editable:\(role)")
-        }
-        guard snap.hasLiveCaret else {
-            return .block(reason: "no_live_caret")
-        }
-        if !snap.hasValidRange && !isKnownTerminalBundle(snap.clientBundleId) {
-            return .block(reason: "no_valid_selection")
-        }
-        return .allow
-    }
-
-    /// Optional zero-prompt Accessibility check: only runs if Accessibility was already granted
-    /// elsewhere (never triggers a system permission dialog). Returns a strictly non-editable role
-    /// name when the focused native UI control clearly cannot accept text input.
-    private static func nonEditableFocusedAxRoleIfTrusted() -> String? {
-        guard AXIsProcessTrusted() else { return nil }
-        let systemWide = AXUIElementCreateSystemWide()
-        // Never allow a slow/frozen frontmost app's AX tree to stall `@MainActor` for 1.5-6.0s
-        // during `Fn` hold-to-talk arming (`IMKServer Stall detected`).
-        AXUIElementSetMessagingTimeout(systemWide, 0.03)
-        var focusedRef: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(
-            systemWide,
-            kAXFocusedUIElementAttribute as CFString,
-            &focusedRef
-        ) == .success,
-            let focusedRef,
-            CFGetTypeID(focusedRef) == AXUIElementGetTypeID()
-        else {
-            return nil
-        }
-        let element = unsafeDowncast(focusedRef, to: AXUIElement.self)
-        AXUIElementSetMessagingTimeout(element, 0.03)
-        var editableRef: CFTypeRef?
-        if AXUIElementCopyAttributeValue(element, "AXEditable" as CFString, &editableRef) == .success,
-           let editable = editableRef as? Bool,
-           editable
-        {
-            return nil
-        }
-        var roleRef: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(element, kAXRoleAttribute as CFString, &roleRef) == .success,
-              let role = roleRef as? String
-        else {
-            return nil
-        }
-        return strictlyNonEditableAxRoles.contains(role) ? role : nil
-    }
-
-    /// Currently focused text client targeted by hold-to-talk voice dictation.
-    public func activeTextClient() -> (key: ObjectIdentifier, client: IMKTextInput)? {
-        guard let key = activeControllerKey,
-              let client = slots[key]?.lastClientObject as? IMKTextInput
-        else {
-            return nil
-        }
-        return (key, client)
-    }
-
-    /// Validates that the currently active IMK text client represents a live editable input field
-    /// (not a stale background app, non-editable webpage body, Finder view, or settings toggle).
-    public func editableVoiceClient() -> (
-        target: (key: ObjectIdentifier, client: IMKTextInput, caret: NSRect)?,
-        blockReason: String?
-    ) {
-        guard let active = activeTextClient() else {
-            return (nil, "no_active_client")
-        }
-        let client = active.client
-        let clientBundle = client.bundleIdentifier() ?? ""
-        let frontBundle = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? ""
-        let ownBundle = Bundle.main.bundleIdentifier ?? ""
-        let winLevel = Int32(client.windowLevel())
-        let normalLevel = CGWindowLevelForKey(.normalWindow)
-        let ownEditable: Bool = if let tv = NSApp.keyWindow?.firstResponder as? NSTextView {
-            tv.isEditable
-        } else {
-            false
-        }
-        let liveCaret = Self.queryValidatedCaretRect(from: client)
-        let sel = client.selectedRange()
-        let marked = client.markedRange()
-        let hasValidRange = (sel.location != NSNotFound) || (marked.location != NSNotFound)
-        let axBlocked = Self.nonEditableFocusedAxRoleIfTrusted()
-
-        let decision = Self.evaluateEditableVoiceTarget(
-            EditableVoiceTargetSnapshot(
-                clientBundleId: clientBundle,
-                frontmostBundleId: frontBundle,
-                ownBundleId: ownBundle,
-                windowLevel: winLevel,
-                normalWindowLevel: normalLevel,
-                hasLiveCaret: liveCaret != nil,
-                hasValidRange: hasValidRange,
-                ownFirstResponderEditable: ownEditable,
-                axBlockedRole: axBlocked
-            )
-        )
-        switch decision {
-        case .allow:
-            if let caret = liveCaret {
-                return ((active.key, client, caret), nil)
-            }
-            return (nil, "no_live_caret")
-        case .block(let reason):
-            return (nil, reason)
-        }
-    }
-
-    /// Discards any in-progress Pinyin preedit before voice dictation takes over marked text.
-    public func discardCompositionForVoice(controllerKey: ObjectIdentifier) {
-        pollTasks.removeValue(forKey: controllerKey)?.cancel()
-        reset(controllerKey: controllerKey)
-        if hadMarkedPreedit(for: controllerKey),
-           let client = slots[controllerKey]?.lastClientObject as? IMKTextInput
-        {
-            client.setMarkedText(
-                "",
-                selectionRange: NSRange(location: 0, length: 0),
-                replacementRange: NSRange(location: NSNotFound, length: 0)
-            )
-        }
-        setHadMarkedPreedit(for: controllerKey, value: false)
-    }
-
     /// Ingests sanitized, RAM-only live screen/window/clipboard text into the shared cross-modal
-    /// entity bus feeding both Keyboard (Stage-1 + Route A) and Voice (`PhoneticRAG` + Pass 1).
+    /// entity bus feeding the keyboard Stage-1 + Route A pipeline.
     @discardableResult
     public func ingestLiveContextText(_ text: String) -> Int {
         guard let handle, !text.isEmpty else { return 0 }
@@ -1011,77 +713,6 @@ public final class ChimeEngineBridge {
     public func scheduleLiveContextAfterActivation(secureInput: Bool = false) {
         LiveContextExtractor.shared.scheduleAfterActivation(secureInput: secureInput) { [weak self] text in
             self?.ingestLiveContextText(text)
-        }
-    }
-
-    /// Read-only personal entity + focused document surrounding context + recent rolling context
-    /// bias prompt for offline `Qwen3-ASR-0.6B`.
-    public func voiceBiasPrompt(controllerKey: ObjectIdentifier?, surroundingText: String = "") -> String {
-        guard let handle else { return "" }
-        refreshLiveContext(secureInput: false, force: true)
-        let sid = controllerKey.flatMap { slots[$0]?.sessionId } ?? 0
-        let ptr: UnsafeMutablePointer<CChar>? = surroundingText.withCString { ctxC in
-            chime_voice_bias_prompt(handle, sid, ctxC)
-        }
-        guard let ptr else { return "" }
-        defer { chime_string_free(ptr) }
-        return String(cString: ptr)
-    }
-
-    /// Applies user custom fillers and optional `BI-12L` contextual polishing to a finalized voice
-    /// transcript before committing to the client app. When `nativeWritten` is true, legacy
-    /// hardcoded filler-pruning heuristics are bypassed.
-    public func polishVoiceTranscript(
-        controllerKey: ObjectIdentifier?,
-        transcript: String,
-        nativeWritten: Bool = false
-    ) -> String {
-        guard let handle, !transcript.isEmpty else { return transcript }
-        let sid = (controllerKey ?? activeControllerKey).flatMap { slots[$0]?.sessionId } ?? 0
-        let ptr: UnsafeMutablePointer<CChar>? = transcript.withCString { cStr in
-            chime_voice_polish_transcript(handle, sid, cStr, nativeWritten)
-        }
-        guard let ptr else { return transcript }
-        defer { chime_string_free(ptr) }
-        return String(cString: ptr)
-    }
-
-    /// Records a finalized voice commit into session rolling context & passive keyboard-retype
-    /// correction tracking.
-    public func recordVoiceCommit(controllerKey: ObjectIdentifier?, committed: String) {
-        guard let handle, !committed.isEmpty else { return }
-        let sid = (controllerKey ?? activeControllerKey).flatMap { slots[$0]?.sessionId } ?? 0
-        committed.withCString { cStr in
-            chime_voice_record_commit(handle, sid, cStr)
-        }
-    }
-
-    /// Records an explicit voice repair (`[REPLACE]` or Selection-as-Replace) so the changed entity
-    /// (`F1 -> Fn`, `机作 -> 基座`) is immediately promoted into personal context-biasing memory.
-    public func recordVoiceCorrection(
-        controllerKey: ObjectIdentifier?,
-        oldText: String,
-        newText: String
-    ) {
-        guard let handle, !oldText.isEmpty else { return }
-        let sid = (controllerKey ?? activeControllerKey).flatMap { slots[$0]?.sessionId } ?? 0
-        oldText.withCString { oldC in
-            newText.withCString { newC in
-                chime_voice_record_correction(handle, sid, oldC, newC)
-            }
-        }
-    }
-
-    /// Persists a structured flight-recorder voice debug event (`voice_debug_log` +
-    /// `input_timeline`) into local SQLite (`user_store.db`).
-    public func recordVoiceDebugEvent(
-        controllerKey: ObjectIdentifier?,
-        payloadJSON: String
-    ) {
-        guard let handle, !payloadJSON.isEmpty else { return }
-        let sid = (controllerKey ?? activeControllerKey).flatMap { slots[$0]?.sessionId } ?? 0
-        payloadJSON.withCString { cStr in
-            chime_voice_record_debug_event(handle, sid, cStr)
         }
     }
 
@@ -1137,7 +768,6 @@ public final class ChimeEngineBridge {
     }
 
     public func deactivate(controllerKey: ObjectIdentifier) {
-        ChimeVoiceController.shared.controllerDeactivated(controllerKey)
         pollTasks.removeValue(forKey: controllerKey)?.cancel()
         if activeControllerKey == controllerKey {
             activeControllerKey = nil

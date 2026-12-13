@@ -25,8 +25,7 @@ pub struct UserHabit {
 /// Portable, privacy-safe snapshot of learned personal language habits exported/imported as a
 /// `.chimesync` file (e.g., via `AirDrop` between macOS and iOS).
 ///
-/// Strictly excludes raw keystrokes (`typing_samples`), voice audio/debug logs
-/// (`voice_debug_log`), and timeline history (`input_timeline`).
+/// Strictly excludes raw keystrokes (`typing_samples`) and timeline history (`input_timeline`).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct UserSyncSnapshot {
     /// Snapshot schema version (`1`).
@@ -238,25 +237,6 @@ impl UserStore {
                  app_bundle_id TEXT NOT NULL,
                  created_secs INTEGER NOT NULL
              );
-             CREATE TABLE IF NOT EXISTS voice_debug_log (
-                 id INTEGER PRIMARY KEY AUTOINCREMENT,
-                 created_ms INTEGER NOT NULL,
-                 app_bundle_id TEXT NOT NULL,
-                 stop_reason TEXT NOT NULL,
-                 audio_ms INTEGER NOT NULL,
-                 pass1_ms INTEGER NOT NULL,
-                 pass2_ms INTEGER NOT NULL,
-                 pass1_draft TEXT NOT NULL,
-                 rag_terms TEXT NOT NULL,
-                 prev_commit TEXT NOT NULL,
-                 pass2_raw TEXT NOT NULL,
-                 final_text TEXT NOT NULL,
-                 noop_guarded INTEGER NOT NULL DEFAULT 0,
-                 wav_path TEXT NOT NULL DEFAULT '',
-                 app_version TEXT NOT NULL DEFAULT '',
-                 model_version TEXT NOT NULL DEFAULT '',
-                 stage_trace TEXT NOT NULL DEFAULT ''
-             );
              CREATE TABLE IF NOT EXISTS input_timeline (
                  id INTEGER PRIMARY KEY AUTOINCREMENT,
                  created_ms INTEGER NOT NULL,
@@ -264,23 +244,13 @@ impl UserStore {
                  app_bundle_id TEXT NOT NULL,
                  text TEXT NOT NULL,
                  diff_old TEXT NOT NULL DEFAULT '',
-                 diff_new TEXT NOT NULL DEFAULT '',
-                 voice_log_id INTEGER NOT NULL DEFAULT 0
+                 diff_new TEXT NOT NULL DEFAULT ''
              );
              CREATE TABLE IF NOT EXISTS sync_meta (
                  key TEXT PRIMARY KEY,
                  value TEXT NOT NULL
              );",
         )?;
-        // Non-destructive schema migration for existing `voice_debug_log` databases.
-        for col in [
-            "ALTER TABLE voice_debug_log ADD COLUMN app_version TEXT NOT NULL DEFAULT ''",
-            "ALTER TABLE voice_debug_log ADD COLUMN model_version TEXT NOT NULL DEFAULT ''",
-            "ALTER TABLE voice_debug_log ADD COLUMN stage_trace TEXT NOT NULL DEFAULT ''",
-        ] {
-            let _ = conn.execute(col, []);
-        }
-
         let mut store = Self::new();
         store.load_tables_from_conn(&conn)?;
         store.conn = Some(conn);
@@ -527,33 +497,6 @@ impl UserStore {
                     i64::try_from(updated_count).unwrap_or(1)
                 ]);
             }
-        }
-    }
-
-    /// Demotes or purges a misrecognized surface from `user_habits` when the user explicitly
-    /// corrects it (`old_span -> new_span`), preventing ASR hallucinations or typos from
-    /// self-poisoning future Pinyin or Voice context biasing.
-    pub fn demote_or_purge_misrecognition(&mut self, reading: &str, surface: &str) {
-        if reading.is_empty() || surface.is_empty() {
-            return;
-        }
-        let should_purge = self
-            .habits
-            .get(&(reading, surface) as &dyn PairKeyRef)
-            .is_some_and(|h| h.commit_count <= 3 || h.weight <= 3.5);
-        if should_purge {
-            self.habits.remove(&(reading, surface) as &dyn PairKeyRef);
-            if let Some(list) = self.custom_words.get_mut(reading) {
-                list.retain(|(s, _)| s != surface);
-            }
-            if let Some(conn) = &self.conn
-                && let Ok(mut stmt) = conn
-                    .prepare_cached("DELETE FROM user_habits WHERE reading = ?1 AND surface = ?2")
-            {
-                let _ = stmt.execute(params![reading, surface]);
-            }
-        } else {
-            self.revert_commit(reading, surface);
         }
     }
 
@@ -885,48 +828,6 @@ impl UserStore {
             .collect()
     }
 
-    /// Returns active personal entities (both CJK and ASCII/bilingual such as `基座`, `瘦金体`,
-    /// `Fn`, `Chime`, `MLX`) aggregated by `surface` across all Pinyin readings and ranked by
-    /// recency-decayed habit weight for voice ASR context biasing.
-    #[must_use]
-    pub fn active_voice_bias_entities_scored(
-        &self,
-        now_secs: u64,
-        limit: usize,
-    ) -> Vec<(String, f32)> {
-        if limit == 0 || self.habits.is_empty() {
-            return Vec::new();
-        }
-        let mut by_surface: HashMap<&str, f32> = HashMap::new();
-        for (PairKey(_reading, surface), habit) in &self.habits {
-            let char_cnt = surface.chars().count();
-            if !(2..=24).contains(&char_cnt) {
-                continue;
-            }
-            let w = Self::decay_weight(habit.weight, habit.last_used_epoch_secs, now_secs);
-            if w <= 0.15 {
-                continue;
-            }
-            *by_surface.entry(surface.as_str()).or_insert(0.0) += w;
-        }
-        let mut ranked: Vec<(f32, String)> = by_surface
-            .into_iter()
-            .map(|(surf, w)| (w, surf.to_string()))
-            .collect();
-        ranked.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-        ranked.truncate(limit);
-        ranked.into_iter().map(|(w, surf)| (surf, w)).collect()
-    }
-
-    /// Returns the top active personal entity surfaces ranked by aggregated recency-decayed weight.
-    #[must_use]
-    pub fn active_voice_bias_entities(&self, now_secs: u64, limit: usize) -> Vec<String> {
-        self.active_voice_bias_entities_scored(now_secs, limit)
-            .into_iter()
-            .map(|(surf, _)| surf)
-            .collect()
-    }
-
     /// Returns lifetime personal entities across ALL stored typing habits and custom words (with
     /// NO recency decay cutoff) aggregated by `surface`, enabling long-distance phonetic recall
     /// (`受精体 -> 瘦金体`, `圣下门 -> 上下文`) even for terms typed or spoken months earlier.
@@ -968,73 +869,8 @@ impl UserStore {
         ranked.into_iter().map(|(w, surf)| (surf, w)).collect()
     }
 
-    /// Persists a voice flight-recorder debug row into `voice_debug_log` (auto-pruned to latest
-    /// `2,000` rows) and returns the inserted `row_id`.
-    #[allow(clippy::too_many_arguments, clippy::cast_possible_wrap)]
-    pub fn record_voice_debug_event(
-        &self,
-        created_ms: u64,
-        app_bundle_id: &str,
-        stop_reason: &str,
-        audio_ms: u64,
-        pass1_ms: u64,
-        pass2_ms: u64,
-        pass1_draft: &str,
-        rag_terms: &str,
-        prev_commit: &str,
-        pass2_raw: &str,
-        final_text: &str,
-        noop_guarded: bool,
-        wav_path: &str,
-        app_version: &str,
-        model_version: &str,
-        stage_trace: &str,
-    ) -> i64 {
-        let Some(conn) = &self.conn else {
-            return 0;
-        };
-        let res = conn.execute(
-            "INSERT INTO voice_debug_log (
-                 created_ms, app_bundle_id, stop_reason, audio_ms, pass1_ms, pass2_ms,
-                 pass1_draft, rag_terms, prev_commit, pass2_raw, final_text, noop_guarded,
-                 wav_path, app_version, model_version, stage_trace
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
-            params![
-                created_ms as i64,
-                app_bundle_id,
-                stop_reason,
-                audio_ms as i64,
-                pass1_ms as i64,
-                pass2_ms as i64,
-                pass1_draft,
-                rag_terms,
-                prev_commit,
-                pass2_raw,
-                final_text,
-                i64::from(noop_guarded),
-                wav_path,
-                app_version,
-                model_version,
-                stage_trace,
-            ],
-        );
-        if res.is_err() {
-            return 0;
-        }
-        let row_id = conn.last_insert_rowid();
-        if row_id % 128 == 0 {
-            let _ = conn.execute(
-                "DELETE FROM voice_debug_log WHERE id <= (SELECT MAX(id) - 2000 FROM \
-                 voice_debug_log)",
-                [],
-            );
-        }
-        row_id
-    }
-
-    /// Appends a unified millisecond-precision input timeline event (`keyboard`, `voice`,
-    /// `keyboard_repair`, `voice_repair`) to `input_timeline` (auto-pruned to latest `10,000` rows)
-    /// for offline quality scoring and cross-modal edit-feedback summarization.
+    /// Appends a millisecond-precision keyboard input timeline event to `input_timeline`
+    /// (auto-pruned to latest `10,000` rows) for offline quality scoring.
     #[allow(clippy::too_many_arguments, clippy::cast_possible_wrap)]
     pub fn record_timeline_event(
         &self,
@@ -1044,15 +880,14 @@ impl UserStore {
         text: &str,
         diff_old: &str,
         diff_new: &str,
-        voice_log_id: i64,
     ) {
         let Some(conn) = &self.conn else {
             return;
         };
         if let Ok(mut stmt) = conn.prepare_cached(
             "INSERT INTO input_timeline (
-                 created_ms, modality, app_bundle_id, text, diff_old, diff_new, voice_log_id
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                 created_ms, modality, app_bundle_id, text, diff_old, diff_new
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         ) && stmt
             .execute(params![
                 created_ms as i64,
@@ -1061,7 +896,6 @@ impl UserStore {
                 text,
                 diff_old,
                 diff_new,
-                voice_log_id,
             ])
             .is_ok()
             && conn.last_insert_rowid() % 128 == 0

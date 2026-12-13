@@ -1,5 +1,5 @@
 //! Zero-dependency, zero-allocation-hot-path GPT-2 / Qwen3 Byte-Level BPE tokenizer shared by
-//! `chime-voice` and `chime-neural`.
+//! `chime-neural`.
 //!
 //! Pre-compiles `vocab.json` + `merges.txt` into:
 //! - `byte_to_sym: [u32; 256]` (direct byte -> initial symbol ID),

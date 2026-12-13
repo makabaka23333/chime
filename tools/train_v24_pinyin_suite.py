@@ -33,7 +33,7 @@ from safetensors.torch import load_file, save_file
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from distill_v15_cached import CompactTokenizer, Qwen3Student, build_rope_cache  # noqa: E402
-from train_asr_eagle_draft import EagleASRDraftLayer, eagle_distill_loss  # noqa: E402
+from train_keyboard_eagle_draft import EagleASRDraftLayer, eagle_distill_loss  # noqa: E402
 from train_smart_punct_head import PUNCT_CLASSES, build_punct_lookup, pack_expressive_punct_blocks  # noqa: E402
 from train_tier1_beam_dpo import seq_candidate_logprobs  # noqa: E402
 from train_tier1_bi12l import QatTier1Student  # noqa: E402

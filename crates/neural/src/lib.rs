@@ -1346,7 +1346,7 @@ impl SafetensorsReranker {
 
     /// Computes exact length-normalized per-character mean log-probability
     /// (`log P(text | left_context) / char_len`) for variable-length candidate comparisons (e.g.
-    /// perplexity-gated voice filler pruning). Returns `None` for empty or OOV candidates.
+    /// perplexity-gated typo pruning). Returns `None` for empty or OOV candidates.
     pub fn score_mean_char_logprob(
         &mut self,
         left_context: &str,

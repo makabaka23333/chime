@@ -21,9 +21,6 @@ def verify_manifest(manifest_path: Path) -> int:
     checks: List[Tuple[str, str, Optional[int]]] = [
         ("app_zip", m["app_zip_url"], m.get("app_zip_bytes")),
         ("base_model", m["base_model_url"], m.get("base_model_bytes")),
-        ("voice_06b", m["voice_pack_url"], m.get("voice_pack_bytes")),
-        ("voice_pro", m["voice_pro_pack_url"], m.get("voice_pro_pack_bytes")),
-        ("edit_tagger", m["voice_edit_tagger_url"], m.get("voice_edit_tagger_bytes")),
         (
             "pkg",
             f"https://github.com/tyrchen/chime/releases/download/v{ver}/Chime-v{ver}-macos-arm64.pkg",
@@ -37,8 +34,6 @@ def verify_manifest(manifest_path: Path) -> int:
     ]
     for label, url_key, bytes_key in [
         ("micro_pack", "micro_pack_url", "micro_pack_bytes"),
-        ("rewrite_lora", "rewrite_lora_url", "rewrite_lora_bytes"),
-        ("voice_pro_lora", "voice_pro_lora_url", "voice_pro_lora_bytes"),
     ]:
         if m.get(url_key):
             checks.append((label, m[url_key], m.get(bytes_key)))

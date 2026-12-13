@@ -8,13 +8,12 @@ Catches all 6 classes of avoidable GPU runtime crashes locally in < 1 second BEF
   Gate 3 — PyTorch / Pruned-Vocab Static Hazard Lints:
            (a) `gradient_checkpointing_enable()` without `use_reentrant=False` (LoRA `requires_grad` drop)
            (b) Raw `old_to_new_gpu[...]` gather without `-1` / `< 0` guard (`CUDA device-side assert`)
-           (c) Bare `datasets.load_dataset(...)` on audio without `decode=False` (`torchcodec` crash)
            (d) Missing `HF_HUB_DISABLE_XET` guard when `huggingface_hub` is used
   Gate 4 — Real Local/Cached Artifact Schema Check (`vocab_map.json` keys: `keep_ids`, `specials`,
            `new_vocab_size`, `orig_vocab_size` — catches stale `old_to_new` key assumptions)
 
 Usage:
-  python3 tools/preflight_colab_script.py tools/train_asr_pro_17b.py [tools/other.py ...]
+  python3 tools/preflight_colab_script.py tools/train_v24_pinyin_suite.py [tools/other.py ...]
 """
 
 from __future__ import annotations
@@ -88,10 +87,7 @@ def audit_script(script_path: Path, tools_dir: Path) -> Tuple[List[str], List[st
     def load_local(mod_name: str) -> Tuple[Set[str], Dict[str, ast.FunctionDef]] | None:
         if mod_name in mod_cache:
             return mod_cache[mod_name]
-        # Handle known wave8 -> wave5 symlink alias
         cand = tools_dir / f"{mod_name}.py"
-        if not cand.is_file() and mod_name == "train_asr_wave8_deliver":
-            cand = tools_dir / "train_asr_wave5_deliver.py"
         if not cand.is_file():
             return None
         res = collect_module_symbols(cand)

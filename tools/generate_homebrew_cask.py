@@ -24,7 +24,7 @@ def main() -> None:
   url "https://github.com/tyrchen/chime/releases/download/v#{{version}}/Chime-v#{{version}}-macos-#{{arch}}.pkg",
       verified: "github.com/tyrchen/chime/"
   name "Chime"
-  desc "100% offline Apple Silicon neural Chinese Pinyin IME & bilingual voice dictation"
+  desc "100% offline Apple Silicon neural Chinese Pinyin IME"
   homepage "https://tyrchen.github.io/chime/"
 
   livecheck do

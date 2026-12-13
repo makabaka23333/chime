@@ -90,20 +90,10 @@ Ji~Lin, Jiaming Tang, Haotian Tang, Shang Yang, Wei-Ming Chen, Wei-Chen Wang, Gu
 \newblock {AWQ}: Activation-aware weight quantization for on-device {LLM} compression and acceleration.
 \newblock In \emph{Proceedings of Machine Learning and Systems (MLSys)}, 2024. arXiv:2306.00978.
 
-\bibitem{malmi2019lasertagger}
-Eric Malmi, Sebastian Krause, Sascha Rothe, Daniil Mirylenka, and Aliaksei Severyn.
-\newblock Encode, tag, realize: High-precision text editing.
-\newblock In \emph{Proceedings of the 2019 Conference on Empirical Methods in Natural Language Processing and the 9th International Joint Conference on Natural Language Processing (EMNLP-IJCNLP)}, pages 5054--5065, 2019. arXiv:1909.01187.
-
 \bibitem{men2024shortgpt}
 Xin Men, Mingyu Xu, Qingyu Zhang, Bingning Wang, Hongyu Lin, Yaojie Lu, Xianpei Han, and Weipeng Chen.
 \newblock {ShortGPT}: Layers in large language models are more redundant than you expect.
 \newblock \emph{arXiv preprint arXiv:2403.03853}, 2024.
-
-\bibitem{radford2023whisper}
-Alec Radford, Jong~Wook Kim, Tao Xu, Greg Brockman, Christine McLeavey, and Ilya Sutskever.
-\newblock Robust speech recognition via large-scale weak supervision.
-\newblock In \emph{Proceedings of the 40th International Conference on Machine Learning (ICML)}, pages 28492--28518, 2023. arXiv:2212.04356.
 
 \bibitem{rafailov2023dpo}
 Rafael Rafailov, Archit Sharma, Eric Mitchell, Christopher~D. Manning, Stefano Ermon, and Chelsea Finn.

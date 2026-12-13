@@ -151,30 +151,6 @@ def check_hot_update_delta_sandbox(repo_root: Path, app_bundle: Path, release_di
         print(f"  [PASS] hot-update delta sandbox ({src_label} -> v{version}, neural/ & SQLite preserved)")
 
 
-def check_worker_cold_boot(app_bundle: Path) -> None:
-    bin_path = app_bundle / "Contents/MacOS/Chime"
-    proc = subprocess.Popen(
-        [str(bin_path), "--voice-worker"],
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-    )
-    try:
-        assert proc.stdin is not None
-        payload = json.dumps({"type": "shutdown"}).encode("utf-8")
-        proc.stdin.write(struct.pack("<BI", 0x01, len(payload)) + payload)
-        proc.stdin.flush()
-        proc.stdin.close()
-        rc = proc.wait(timeout=10)
-        if rc != 0:
-            err = proc.stderr.read().decode("utf-8", errors="replace") if proc.stderr else ""
-            raise AssertionError(f"signed Chime --voice-worker exited {rc}: {err}")
-        print("  [PASS] signed Chime --voice-worker cold boot & clean shutdown")
-    finally:
-        if proc.poll() is None:
-            proc.kill()
-
-
 def main() -> int:
     repo_root = Path(__file__).resolve().parent.parent
     app_bundle = repo_root / "dist/Chime.app"
@@ -190,7 +166,6 @@ def main() -> int:
     check_metallib_macos14_compat(app_bundle)
     check_codesign_and_pkg(app_bundle, release_dir, version)
     check_hot_update_delta_sandbox(repo_root, app_bundle, release_dir, version)
-    check_worker_cold_boot(app_bundle)
     print("[L3 PASSED] All upgrade, compatibility, and signature checks succeeded.", flush=True)
     return 0
 

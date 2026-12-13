@@ -4,7 +4,7 @@ version.workspace = true
 authors.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Shared Apple Silicon MLX Metal primitives (fused Linear, quantized Embedding, ChunkedKvCache, metallib loader) for Chime neural and voice engines"
+description = "Shared Apple Silicon MLX Metal primitives (fused Linear, quantized Embedding, ChunkedKvCache, metallib loader) for the Chime neural engine"
 
 [lints]
 workspace = true
