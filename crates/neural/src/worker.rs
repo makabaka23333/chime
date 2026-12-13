@@ -21,6 +21,56 @@ use crate::{
 /// Request for Route A (Pinyin-constrained autoregressive neural beam search + exact-lexicon
 /// Bayesian fusion) dispatched to the dedicated Metal GPU actor thread.
 #[derive(Debug, Clone)]
+enum ActorCmd {
+    Async(RerankJob),
+    TimedOrAsync {
+        job: RerankJob,
+        sync_reply_tx: Sender<Vec<f32>>,
+    },
+    Sync {
+        left_context: String,
+        app_bundle_id: String,
+        candidate_texts: Vec<String>,
+        scoring_mode: ScoringMode,
+        deadline: Option<Instant>,
+        reply_tx: Sender<Vec<f32>>,
+    },
+    MeanCharLogProb {
+        left_context: String,
+        candidate_texts: Vec<String>,
+        deadline: Option<Instant>,
+        reply_tx: Sender<Vec<Option<f32>>>,
+    },
+    RouteADecode {
+        req: RouteADecodeRequest,
+        reply_tx: Sender<Vec<NeuralBeamCandidate>>,
+    },
+    RouteATimedOrAsync {
+        session_id: u64,
+        generation_id: u64,
+        seq: u64,
+        coalesce: Duration,
+        dispatched_at: Instant,
+        req: RouteADecodeRequest,
+        sync_reply_tx: Sender<Vec<NeuralBeamCandidate>>,
+    },
+    /// Wakes a pending `RouteATimedOrAsync` out of its burst-typing coalesce sleep immediately
+    /// when the user commits with Space or punctuation right after typing the last letter.
+    FlushRouteA,
+    /// Releases transient KV/beam caches and MLX Metal cached buffers back to macOS unified memory.
+    TrimMemory,
+    Ghost(GhostJob),
+    ConfigureTier2 {
+        model_dir: Option<PathBuf>,
+        config: Tier2Config,
+        reply_tx: Option<Sender<Result<bool, String>>>,
+    },
+    SetSearchConfig {
+        beam_cfg: crate::BeamSearchConfig,
+        channel_cfg: crate::ChannelConfig,
+    },
+}
+
 pub struct RouteADecodeRequest {
     /// Active `macOS` host application bundle identifier (for `Multi-LoRA` dynamic routing).
     pub app_bundle_id: String,
