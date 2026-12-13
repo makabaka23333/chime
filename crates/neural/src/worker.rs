@@ -1147,7 +1147,6 @@ fn execute_actor_cmd(cmd: ActorCmd, ctx: &mut ActorStepCtx<'_>) -> bool {
                 .score_mean_char_logprob(&left_context, &candidate_texts);
             let _ = reply_tx.send(scores);
         }
-        }
         ActorCmd::RouteADecode { req, reply_tx } => {
             let out = run_route_a_request(ctx.reranker, &req);
             let _ = reply_tx.send(out);
