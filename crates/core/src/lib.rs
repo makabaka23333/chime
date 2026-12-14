@@ -66,6 +66,10 @@ pub use crate::{
 /// Maximum concurrent sessions retained in Rust regardless of leaked `IMKInputController` shells.
 pub const MAX_ACTIVE_SESSIONS: usize = 32;
 
+/// Single characters surfaced for a lone consonant initial, capped so the raw letter stays within
+/// the default 5-candidate page for English input.
+const SINGLE_INITIAL_CHAR_LIMIT: usize = 3;
+
 /// Errors raised when importing external dictionaries/packs or reloading `ChimeEngine`.
 #[derive(Debug, Error)]
 #[non_exhaustive]
@@ -2725,6 +2729,7 @@ impl ChimeEngine {
         }
         self.sessions[idx].all_candidates = cands;
         self.inject_live_entity_stage1_matches(idx, &raw_clone);
+        self.inject_single_initial_chars(idx, &raw_clone);
         // Sacred Bar Exactness Invariant: extract ALL `MatchKind::Completion` candidates out of
         // `all_candidates` into `tab_completion` so Space / `1..9` / mouse selection NEVER commit
         // untyped characters; continuations/completions trigger EXCLUSIVELY via `Tab`.
@@ -2813,6 +2818,49 @@ impl ChimeEngine {
                     },
                 );
             }
+        }
+    }
+
+    /// Surfaces the highest-frequency single characters behind a lone consonant initial (`d` ->
+    /// 的/地/得, `s` -> 是) in full-Pinyin mode. Mainstream IME mappings fall out of the lexicon's
+    /// own `log_prob` ranking, so no frequency table is duplicated here.
+    fn inject_single_initial_chars(&mut self, idx: usize, raw_clone: &str) {
+        // ponytail: single letters only; `zh`/`ch`/`sh` would need 2-letter initial support.
+        if self.config.scheme != ShuangpinScheme::Full || raw_clone.len() != 1 {
+            return;
+        }
+        if !chime_phonetics::is_pinyin_initial(raw_clone) {
+            return;
+        }
+        let mut hits: Vec<(String, f32)> = Vec::new();
+        for syllable in chime_phonetics::syllables_for_initial(raw_clone) {
+            for entry in self
+                .lexicon
+                .lookup_exact_with_limit(&[syllable], SINGLE_INITIAL_CHAR_LIMIT)
+            {
+                if entry.surface.chars().count() == 1
+                    && !hits.iter().any(|(t, _)| *t == entry.surface)
+                {
+                    hits.push((entry.surface, entry.log_prob));
+                }
+            }
+        }
+        hits.sort_by(|a, b| b.1.total_cmp(&a.1));
+        let cands = &mut self.sessions[idx].all_candidates;
+        // Inserting ascending at index 0 leaves the list in descending frequency order.
+        for (text, score) in hits.into_iter().take(SINGLE_INITIAL_CHAR_LIMIT).rev() {
+            if cands.iter().any(|c| c.text == text) {
+                continue;
+            }
+            cands.insert(
+                0,
+                Candidate {
+                    text,
+                    score,
+                    kind: MatchKind::Abbreviation,
+                    consumed_bytes: raw_clone.len(),
+                },
+            );
         }
     }
 

@@ -1008,3 +1008,123 @@ fn candidate_tones_demote_and_edit_preedit_raw_work_cleanly() {
     assert!(!demoted.toast_override.is_empty());
     assert!(!demoted.candidates.is_empty());
 }
+
+#[test]
+fn single_initial_letter_ranks_its_top_character_first() {
+    // Seed lexicon frequencies decide the mapping, so no per-letter table is duplicated here.
+    for (letter, expected) in [
+        (b'd', "的"),
+        (b's', "是"),
+        (b'l', "了"),
+        (b'w', "我"),
+        (b'z', "在"),
+        (b'y', "一"),
+        (b'b', "不"),
+        (b'g', "个"),
+    ] {
+        let mut engine = ChimeEngine::default();
+        let sid = engine.create_session("md.obsidian");
+        let resp = engine.process_key(sid, key(letter, 0), 100);
+        assert_eq!(
+            resp.candidates.first().map(|c| c.text.as_str()),
+            Some(expected),
+            "`{}` should rank {} first",
+            letter as char,
+            expected
+        );
+        // The raw letter must survive on the default 5-candidate page for English input.
+        assert!(
+            resp.candidates.len() <= 5,
+            "`{}` pushed the raw letter off the first page",
+            letter as char
+        );
+        assert_eq!(
+            engine.process_key(sid, key(b' ', 0x31), 101).committed_text,
+            expected
+        );
+    }
+}
+
+#[test]
+fn single_initial_letter_keeps_the_raw_letter_for_english_input() {
+    let mut engine = ChimeEngine::default();
+    let sid = engine.create_session("md.obsidian");
+    let resp = engine.process_key(sid, key(b'd', 0), 100);
+    let letters = resp.candidates.iter().filter(|c| c.text == "d").count();
+    assert_eq!(
+        letters, 1,
+        "the raw letter must stay selectable exactly once"
+    );
+}
+
+#[test]
+fn non_initial_letters_are_left_alone() {
+    // Vowels are already valid syllables and `i`/`u`/`v` must not gain shorthand characters.
+    for letter in [b'a', b'e', b'i', b'o', b'u', b'v'] {
+        let mut engine = ChimeEngine::default();
+        let sid = engine.create_session("md.obsidian");
+        let resp = engine.process_key(sid, key(letter, 0), 100);
+        assert!(
+            resp.candidates
+                .iter()
+                .all(|c| c.kind != MatchKind::Abbreviation),
+            "`{}` is not a consonant initial and must not gain shorthand characters",
+            letter as char
+        );
+    }
+}
+
+#[test]
+fn shuangpin_keeps_its_own_initial_expansion() {
+    // Shuangpin already resolves a lone key through `expand_shuangpin_initial`; the full-Pinyin
+    // shorthand must stay inert instead of stacking a second copy of the same characters.
+    let mut engine = ChimeEngine::default();
+    let mut cfg = engine.config().clone();
+    cfg.scheme = ShuangpinScheme::Microsoft;
+    engine
+        .update_config(cfg)
+        .unwrap_or_else(|_| std::process::abort());
+    let sid = engine.create_session("md.obsidian");
+    let resp = engine.process_key(sid, key(b'd', 0), 100);
+
+    let surfaces: Vec<&str> = resp.candidates.iter().map(|c| c.text.as_str()).collect();
+    let mut deduped = surfaces.clone();
+    deduped.sort_unstable();
+    deduped.dedup();
+    assert_eq!(
+        surfaces.len(),
+        deduped.len(),
+        "Shuangpin must not stack duplicate shorthand characters: {surfaces:?}"
+    );
+    assert!(
+        surfaces
+            .first()
+            .is_some_and(|s| is_cjk_hanzi(s.chars().next().unwrap_or(' '))),
+        "Shuangpin already leads with a character, got {surfaces:?}"
+    );
+}
+
+#[test]
+fn committing_an_initial_shorthand_records_the_character_not_the_letter() {
+    let mut engine = ChimeEngine::default();
+    let sid = engine.create_session("md.obsidian");
+    // Three repeats: the reported regression accumulated `d -> d` across mistypes.
+    for _ in 0..3 {
+        let _ = engine.process_key(sid, key(b'd', 0), 100);
+        let _ = engine.process_key(sid, key(b' ', 0x31), 101);
+    }
+    let habits = engine.export_user_sync_snapshot().habits;
+    let learned: Vec<&str> = habits
+        .iter()
+        .filter(|h| h.reading == "d")
+        .map(|h| h.surface.as_str())
+        .collect();
+    assert!(
+        !learned.is_empty(),
+        "committing the shorthand should still personalize future ranking"
+    );
+    assert!(
+        learned.iter().all(|&surface| surface != "d"),
+        "user_habits must not learn the raw letter `d -> d`, got {learned:?}"
+    );
+}
