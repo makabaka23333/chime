@@ -1192,25 +1192,6 @@ impl ChimeEngine {
             .collect()
     }
 
-    /// Returns live entities scoped to `app_bundle_id` plus explicit cross-app user corrections
-    /// (`app_bundle_id.is_empty()`), newest first. Used for Pass 1's unconditional pre-speech
-    /// acoustic prompt so passive text captured in another app (e.g. a browser chat) never
-    /// degrades acoustics in the current app (e.g. a terminal or IDE).
-    #[must_use]
-    pub(crate) fn active_live_entities_for_app(&self, app_bundle_id: &str) -> Vec<String> {
-        let now = Instant::now();
-        self.live_context_entities
-            .iter()
-            .rev()
-            .filter(|e| {
-                now.saturating_duration_since(e.last_seen) < Duration::from_mins(10)
-                    && (e.app_bundle_id.is_empty()
-                        || (!app_bundle_id.is_empty() && e.app_bundle_id == app_bundle_id))
-            })
-            .map(|e| e.surface.clone())
-            .collect()
-    }
-
     /// Promotes an explicit user correction or verified entity globally across apps (`app_bundle_id
     /// = ""`).
     pub(crate) fn promote_live_entity(&mut self, surface: &str) -> bool {
@@ -3090,16 +3071,6 @@ impl ChimeEngine {
             return;
         }
         append_block_sliding_window(&mut self.app_rolling_context, app_bundle_id, text);
-        append_block_sliding_window(&mut self.app_discourse_history, app_bundle_id, text);
-    }
-
-    pub(crate) fn record_app_discourse_history(&mut self, app_bundle_id: &str, text: &str) {
-        if app_bundle_id.is_empty()
-            || text.is_empty()
-            || sanitize::is_sensitive_or_secret_text(text)
-        {
-            return;
-        }
         append_block_sliding_window(&mut self.app_discourse_history, app_bundle_id, text);
     }
 

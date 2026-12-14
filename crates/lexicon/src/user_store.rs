@@ -538,6 +538,7 @@ impl UserStore {
         }
     }
 
+    /// Persists a rejected-vs-preferred correction for `reading` in RAM and SQLite.
     pub fn record_negative_feedback(&mut self, reading: &str, rejected: &str, preferred: &str) {
         if rejected == preferred || reading.is_empty() {
             return;
@@ -905,9 +906,6 @@ impl UserStore {
             .map(|(_, py, surf, boost)| (py, surf, boost))
             .collect()
     }
-
-    /// Returns the top active personal entity surfaces ranked by aggregated recency-decayed weight.
-    #[must_use]
 
     /// Returns lifetime personal entities across ALL stored typing habits and custom words (with
     /// NO recency decay cutoff) aggregated by `surface`, enabling long-distance phonetic recall
