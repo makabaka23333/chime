@@ -7,6 +7,7 @@
 pub mod config;
 pub mod datetime;
 pub mod emoji;
+mod entity_intel;
 pub mod key;
 pub mod metrics;
 pub mod personalize;
@@ -15,7 +16,6 @@ pub mod punctuation;
 mod route_a;
 pub mod sanitize;
 pub mod tuning;
-mod entity_intel;
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -35,9 +35,9 @@ use chime_lexicon::{
 };
 pub use chime_lexicon::{UserSyncImportReport, UserSyncSnapshot};
 #[cfg(feature = "neural-mlx")]
-use chime_neural::{AsyncRerankHandle, LoraMountSpec, Tier2Config};
-#[cfg(feature = "neural-mlx")]
 pub use chime_neural::AsyncWakeCallback;
+#[cfg(feature = "neural-mlx")]
+use chime_neural::{AsyncRerankHandle, LoraMountSpec, Tier2Config};
 use chime_phonetics::{ShuangpinScheme, char_tone_mask_for_syllable, format_segmented_preedit};
 pub use chime_phonetics::{TouchKeyAlt, TouchKeyHint};
 use serde::{Deserialize, Serialize};
@@ -3573,8 +3573,6 @@ impl ChimeEngine {
         self.user_store
             .record_commit(&reading, trimmed, &app_id, now_epoch_secs);
         let _ = self.promote_live_entity(trimmed);
-
-
     }
 
     fn try_autocorrect_inline_english(

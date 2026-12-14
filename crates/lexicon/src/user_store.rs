@@ -500,8 +500,6 @@ impl UserStore {
         }
     }
 
-
-
     /// Returns the observed commit count for `surface` inside `app_bundle_id` (`L2` scene memory).
     #[must_use]
     pub fn app_affinity_count(&self, app_bundle_id: &str, surface: &str) -> u32 {
@@ -910,7 +908,6 @@ impl UserStore {
 
     /// Returns the top active personal entity surfaces ranked by aggregated recency-decayed weight.
     #[must_use]
-
 
     /// Returns lifetime personal entities across ALL stored typing habits and custom words (with
     /// NO recency decay cutoff) aggregated by `surface`, enabling long-distance phonetic recall

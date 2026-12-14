@@ -1082,17 +1082,14 @@ pub unsafe extern "C" fn chime_clear_live_context(engine: *mut ChimeEngineHandle
 /// correction tracker.
 ///
 /// # Safety
-///
 
 /// corrected entity directly into personal context-biasing memory.
 ///
 /// # Safety
-///
 
 /// in local `SQLite` (`user_store.db`).
 ///
 /// # Safety
-///
 
 /// Returns a 26-bit lowercase ASCII bitmask (`bit 0 = 'a' .. bit 25 = 'z'`) of keys that can
 /// validly continue `session_id`'s trailing syllable (`DES-370 §1.1`).
@@ -1113,13 +1110,11 @@ pub unsafe extern "C" fn chime_engine_valid_next_pinyin_keys(
     eng.inner.valid_next_pinyin_keys(session_id)
 }
 
-
 /// configurable idle auto-exit timeout (`0` = stay resident forever; `> 0` = exit cleanly after
 
 /// (`1`) or classic Selection-as-Replace (`0`) (`DES-370 §2.2`).
 ///
 /// # Safety
-///
 
 /// `deliver_hygiene` + CJK/Latin spacing) so macOS and iOS share one single source of truth with
 /// zero duplicated regex logic.
@@ -1127,7 +1122,6 @@ pub unsafe extern "C" fn chime_engine_valid_next_pinyin_keys(
 /// Caller must free the returned pointer with [`chime_string_free`].
 ///
 /// # Safety
-///
 
 /// Frees a C string returned by any `chime_*` FFI function.
 ///

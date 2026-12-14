@@ -159,7 +159,6 @@ fn bench_2_fuzzy_vs_8_fuzzy_latency() {
             worst_full.0,
         );
     }
-
 }
 
 #[test]
