@@ -89,6 +89,7 @@ char *chime_session_rescore_guided(
 );
 
 int64_t chime_import_asset(ChimeEngineHandle *engine, const char *asset_path);
+int64_t chime_import_assets(ChimeEngineHandle *engine, const char *paths_json);
 bool chime_remove_pack(ChimeEngineHandle *engine, const char *pack_id);
 bool chime_remove_dict(ChimeEngineHandle *engine, const char *dict_name);
 void chime_reload_assets(ChimeEngineHandle *engine);

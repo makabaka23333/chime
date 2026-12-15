@@ -4,7 +4,7 @@
 use std::{
     ffi::{CStr, CString, c_char, c_void},
     panic::{AssertUnwindSafe, catch_unwind},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -853,6 +853,38 @@ pub unsafe extern "C" fn chime_import_asset(
                 return -1;
             };
             eng.import_external_asset(&path)
+                .ok()
+                .and_then(|n| i64::try_from(n).ok())
+                .unwrap_or(-1)
+        })
+    }
+}
+
+/// Imports one or more external assets from a JSON array of absolute path strings, aggregating
+/// imported entry counts. Supports dictionaries, `.imepack` cartridges, and plain folders
+/// (scanned one level deep).
+///
+/// # Safety
+///
+/// `engine` and `paths_json` must be valid pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn chime_import_assets(
+    engine: *mut ChimeEngineHandle,
+    paths_json: *const c_char,
+) -> i64 {
+    if paths_json.is_null() {
+        return -1;
+    }
+    // SAFETY: Caller contract.
+    unsafe {
+        with_engine_mut(engine, -1, |eng| {
+            let raw = CStr::from_ptr(paths_json).to_string_lossy();
+            let Ok(items) = serde_json::from_str::<Vec<String>>(&raw) else {
+                return -1;
+            };
+            let paths: Vec<PathBuf> = items.iter().map(PathBuf::from).collect();
+            let refs: Vec<&Path> = paths.iter().map(PathBuf::as_path).collect();
+            eng.import_external_assets(&refs)
                 .ok()
                 .and_then(|n| i64::try_from(n).ok())
                 .unwrap_or(-1)

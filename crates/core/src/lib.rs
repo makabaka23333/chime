@@ -1006,7 +1006,18 @@ impl ChimeEngine {
     /// # Errors
     ///
     /// Returns [`EngineError`] if parsing or writing the imported asset fails.
+    /// Imports a single external asset (dictionary, `.imepack` cartridge, or folder).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError`] if parsing or writing the imported asset fails.
     pub fn import_external_asset(&mut self, path: &Path) -> Result<usize, EngineError> {
+        self.process_external_asset(path)
+    }
+
+    /// Imports a single external asset; see [`ChimeEngine::import_external_asset`] for the
+    /// dispatch.
+    fn process_external_asset(&mut self, path: &Path) -> Result<usize, EngineError> {
         let support_dir = self
             .app_support_dir
             .clone()
@@ -1068,6 +1079,47 @@ impl ChimeEngine {
             self.push_mounted_dict_summary(&out_path);
         }
         Ok(stats.imported_entries)
+    }
+
+    /// Imports one or more external assets (dictionaries, `.imepack` cartridges, or folders
+    /// containing them), aggregating imported entry counts across all items.
+    ///
+    /// A folder is scanned one level deep for supported dictionary / pack files. Any `.imepack`
+    /// install triggers a full asset reload internally.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError`] if reading or parsing any item fails.
+    pub fn import_external_assets(&mut self, paths: &[&Path]) -> Result<usize, EngineError> {
+        let mut total = 0usize;
+        for path in paths {
+            if path.is_dir() && !path.join("manifest.json").exists() {
+                let mut items: Vec<PathBuf> = std::fs::read_dir(path)?
+                    .filter_map(Result::ok)
+                    .map(|e| e.path())
+                    .filter(|p| {
+                        let ext = p
+                            .extension()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("")
+                            .to_ascii_lowercase();
+                        p.is_dir()
+                            || matches!(
+                                ext.as_str(),
+                                "scel" | "bdict" | "imedict" | "zip" | "tsv" | "txt"
+                            )
+                            || p.to_string_lossy().ends_with(".dict.yaml")
+                    })
+                    .collect();
+                items.sort();
+                total += self.import_external_assets(
+                    &items.iter().map(PathBuf::as_path).collect::<Vec<_>>(),
+                )?;
+            } else {
+                total += self.process_external_asset(path)?;
+            }
+        }
+        Ok(total)
     }
 
     /// Borrows the underlying [`Lexicon`] mutably.

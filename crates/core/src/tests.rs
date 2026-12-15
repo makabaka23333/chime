@@ -506,6 +506,49 @@ fn test_should_report_and_remove_user_dicts_individually() {
 }
 
 #[test]
+fn test_should_import_multiple_assets_and_folder_in_batch() {
+    let support_dir =
+        std::env::temp_dir().join(format!("chime-batch-import-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&support_dir);
+    std::fs::create_dir_all(&support_dir).unwrap_or_else(|_| std::process::abort());
+
+    let write_tsv = |name: &str, surface: &str| {
+        let p = support_dir.join(name);
+        std::fs::write(&p, format!("{surface}\tde\n")).unwrap_or_else(|_| std::process::abort());
+        p
+    };
+    let first = write_tsv("alpha-dict.tsv", "阿尔法");
+    let second = write_tsv("beta-dict.tsv", "贝塔");
+
+    // Folder containing a mix of supported and unsupported files.
+    let folder = support_dir.join("bundle");
+    std::fs::create_dir_all(&folder).unwrap_or_else(|_| std::process::abort());
+    std::fs::write(folder.join("gamma-dict.tsv"), "伽马\tga\n")
+        .unwrap_or_else(|_| std::process::abort());
+    std::fs::write(folder.join("readme.md"), "# not a dict")
+        .unwrap_or_else(|_| std::process::abort());
+
+    let mut engine =
+        ChimeEngine::with_data_dir(&support_dir, None).unwrap_or_else(|_| std::process::abort());
+    assert!(engine.status().dict_details.is_empty());
+
+    let paths: Vec<&std::path::Path> = vec![&first, &second, &folder];
+    let total = engine
+        .import_external_assets(&paths)
+        .unwrap_or_else(|_| std::process::abort());
+    assert_eq!(total, 3);
+
+    let st = engine.status();
+    assert_eq!(st.dict_details.len(), 3);
+    let names: Vec<&str> = st.dict_details.iter().map(|d| d.name.as_str()).collect();
+    assert!(names.contains(&"alpha-dict"));
+    assert!(names.contains(&"beta-dict"));
+    assert!(names.contains(&"gamma-dict"));
+
+    let _ = std::fs::remove_dir_all(&support_dir);
+}
+
+#[test]
 fn test_should_auto_correct_inline_english_preserve_case_exempt_terminals_and_undo_on_backspace() {
     let mut engine = ChimeEngine::default();
     let sid = engine.create_session("md.obsidian");

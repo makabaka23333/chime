@@ -46,13 +46,16 @@ public final class ChimeSettingsWindowController {
         panel.title = "导入词库 (.scel / .bdict / .dict.yaml / .tsv) 或扩展卡带 (.imepack / .imepack.zip)"
         panel.canChooseFiles = true
         panel.canChooseDirectories = true
-        panel.allowsMultipleSelection = false
+        panel.allowsMultipleSelection = true
         NSApp.activate(ignoringOtherApps: true)
-        if panel.runModal() == .OK, let url = panel.url {
-            let imported = ChimeEngineBridge.shared.importAsset(url: url)
+        if panel.runModal() == .OK {
+            let urls = panel.urls
+            if urls.isEmpty { return }
+            let imported = ChimeEngineBridge.shared.importAssets(urls: urls)
+            let names = urls.map(\.lastPathComponent).joined(separator: "、")
             importResultMessage = imported >= 0
-                ? "已导入 \(url.lastPathComponent)：\(imported) 条词条"
-                : "导入失败：\(url.lastPathComponent)"
+                ? "已导入 \(names)：共 \(imported) 条词条"
+                : "导入失败：\(names)"
         } else {
             importResultMessage = nil
         }

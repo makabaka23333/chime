@@ -1175,6 +1175,20 @@ public final class ChimeEngineBridge {
         }
     }
 
+    /// Imports multiple assets (dictionaries, `.imepack` cartridges, or folders) in one batch.
+    public func importAssets(urls: [URL]) -> Int64 {
+        guard let handle else { return -1 }
+        let paths = urls.map(\.path)
+        guard let jsonData = try? JSONEncoder().encode(paths),
+              let jsonStr = String(data: jsonData, encoding: .utf8)
+        else {
+            return -1
+        }
+        return jsonStr.withCString { cStr in
+            chime_import_assets(handle, cStr)
+        }
+    }
+
     @discardableResult
     public func removePack(id: String) -> Bool {
         guard let handle else { return false }
