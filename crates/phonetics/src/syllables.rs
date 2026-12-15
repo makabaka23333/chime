@@ -181,14 +181,15 @@ pub fn syllables_for_initial(init: &str) -> Vec<SyllableId> {
     out
 }
 
-/// Returns every Unicode CJK Unified Ideograph (`U+4E00..=U+9FFF`) whose Mandarin reading
+/// Returns every basic-block CJK Unified Ideograph (`U+4E00..=U+9FA5`) whose Mandarin reading
 /// (including heteronyms) maps to `id`, lazily built once on first single-syllable lookup (~2 ms).
+/// Extension blocks (`𦨆` U+26A06 etc.) are excluded so exhaustive paging stays useful.
 #[must_use]
 pub fn unicode_chars_for_syllable(id: SyllableId) -> &'static [char] {
     static INDEX: OnceLock<Vec<Vec<char>>> = OnceLock::new();
     let table = INDEX.get_or_init(|| {
         let mut buckets: Vec<Vec<char>> = vec![Vec::new(); CANONICAL_SYLLABLES.len()];
-        for cp in 0x4E00_u32..=0x9FFF_u32 {
+        for cp in 0x4E00_u32..=0x9FA5_u32 {
             let Some(ch) = char::from_u32(cp) else {
                 continue;
             };

@@ -1550,8 +1550,8 @@ impl LatticeDecoder {
                     }
                 }
             }
-            // Tier 3 (single-syllable exhaustive fallback): append any remaining Unicode CJK
-            // Unified Ideographs (`U+4E00..=U+9FFF`, e.g. `玙`, `晟`, `晗`, `煊`, `犇`, `骉`)
+            // Tier 3 (single-syllable exhaustive fallback): append any remaining basic-block CJK
+            // Unified Ideographs (`U+4E00..=U+9FA5`, e.g. `玙`, `晟`, `晗`, `煊`, `犇`, `骉`)
             // strictly AFTER all corpus-ranked lexicon characters so common characters always
             // lead while every single Chinese character can be paged through in order.
             if is_single_syllable_input {
