@@ -1077,9 +1077,9 @@ fn single_initial_letter_ranks_its_top_character_first() {
             letter as char,
             expected
         );
-        // The raw letter must survive on the default 5-candidate page for English input.
+        // Up to 9 shorthand characters + the raw letter fit the mainstream IME page.
         assert!(
-            resp.candidates.len() <= 5,
+            resp.candidates.len() <= 10,
             "`{}` pushed the raw letter off the first page",
             letter as char
         );

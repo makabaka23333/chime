@@ -227,7 +227,7 @@ const fn default_anti_jitter_ms() -> u64 {
 }
 
 const fn default_page_size() -> usize {
-    5
+    9
 }
 
 const fn default_candidate_font_size() -> u32 {
@@ -272,7 +272,7 @@ impl Default for ChimeConfig {
             semicolon_apostrophe_select: false,
             record_training_samples: false,
             anti_jitter_ms: 60,
-            page_size: 5,
+            page_size: 9,
             candidate_font_size: 15,
             candidate_layout: CandidateLayout::Horizontal,
             candidate_theme: CandidateTheme::System,

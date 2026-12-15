@@ -66,9 +66,8 @@ pub use crate::{
 /// Maximum concurrent sessions retained in Rust regardless of leaked `IMKInputController` shells.
 pub const MAX_ACTIVE_SESSIONS: usize = 32;
 
-/// Single characters surfaced for a lone consonant initial, capped so the raw letter stays within
-/// the default 5-candidate page for English input.
-const SINGLE_INITIAL_CHAR_LIMIT: usize = 3;
+/// Single characters surfaced for a lone consonant initial, matching the mainstream IME page.
+const SINGLE_INITIAL_CHAR_LIMIT: usize = 9;
 
 /// Errors raised when importing external dictionaries/packs or reloading `ChimeEngine`.
 #[derive(Debug, Error)]
