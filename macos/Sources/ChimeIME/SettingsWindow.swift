@@ -776,12 +776,6 @@ struct ChimeSettingsView: View {
 private struct CandidateAppearanceControls: View {
     @Binding var config: ChimeConfigDTO
 
-    private var glassSupported: Bool {
-        ProcessInfo.processInfo.isOperatingSystemAtLeast(
-            OperatingSystemVersion(majorVersion: 26, minorVersion: 0, patchVersion: 0)
-        )
-    }
-
     /// 面板圆角的可绘上限：圆弧不能超过面板高度的一半，与宿主同一公式。详见 docs/candidate-corner-geometry.md
     private var panelRadiusCap: Double {
         let cellHeight = CandidateAppearance.cellHeight(fontSize: CGFloat(config.candidate_font_size))
@@ -793,22 +787,10 @@ private struct CandidateAppearanceControls: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Picker("候选栏材质", selection: $config.candidate_material) {
-                Text("毛玻璃").tag("vibrancy")
-                Text("液态玻璃").tag("glass").disabled(!glassSupported)
-            }
-            .pickerStyle(.segmented)
-
-            if !glassSupported {
-                Text("液态玻璃需 macOS 26 或更高版本；当前系统下宿主自动回退为毛玻璃。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            } else {
-                // 实测：NSGlassEffectView 仅有 style 两档，浓度与折射由 WindowServer 全局施加，无应用内数值参数。
-                Text("液态玻璃的浓度与折射跟随系统外观设置，应用内无数值参数。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
+            // 实测：NSGlassEffectView 仅有 style 两档，浓度与折射由 WindowServer 全局施加，无应用内数值参数。
+            Text("液态玻璃的浓度与折射跟随系统外观设置，应用内无数值参数。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
 
             sliderRow("面板圆角", value: $config.candidate_panel_radius, range: 0...panelRadiusCap)
             sliderRow("上下边距", value: $config.candidate_padding_v, range: 0...16)

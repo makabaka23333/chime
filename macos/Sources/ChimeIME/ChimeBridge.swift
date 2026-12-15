@@ -261,7 +261,7 @@ public struct ChimeConfigDTO: Codable, Sendable, Equatable {
         candidate_font_size: 15,
         candidate_layout: "horizontal",
         candidate_theme: "system",
-        candidate_material: "vibrancy",
+        candidate_material: "glass",
         candidate_panel_radius: 11.0,
         candidate_padding_v: 7.0,
         candidate_padding_h: 10.0,
@@ -299,7 +299,7 @@ public struct ChimeConfigDTO: Codable, Sendable, Equatable {
         candidate_font_size: Int,
         candidate_layout: String,
         candidate_theme: String = "system",
-        candidate_material: String = "vibrancy",
+        candidate_material: String = "glass",
         candidate_panel_radius: Double = 11.0,
         candidate_padding_v: Double = 7.0,
         candidate_padding_h: Double = 10.0,
@@ -374,7 +374,7 @@ public struct ChimeConfigDTO: Codable, Sendable, Equatable {
         self.candidate_font_size = try c.decodeIfPresent(Int.self, forKey: .candidate_font_size) ?? 15
         self.candidate_layout = try c.decodeIfPresent(String.self, forKey: .candidate_layout) ?? "horizontal"
         self.candidate_theme = try c.decodeIfPresent(String.self, forKey: .candidate_theme) ?? "system"
-        self.candidate_material = try c.decodeIfPresent(String.self, forKey: .candidate_material) ?? "vibrancy"
+        self.candidate_material = try c.decodeIfPresent(String.self, forKey: .candidate_material) ?? "glass"
         self.candidate_panel_radius = try c.decodeIfPresent(Double.self, forKey: .candidate_panel_radius) ?? 11.0
         self.candidate_padding_v = try c.decodeIfPresent(Double.self, forKey: .candidate_padding_v) ?? 7.0
         self.candidate_padding_h = try c.decodeIfPresent(Double.self, forKey: .candidate_padding_h) ?? 10.0

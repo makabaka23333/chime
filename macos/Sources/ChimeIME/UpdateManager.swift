@@ -76,8 +76,7 @@ public final class ChimeUpdateManager: ObservableObject {
     private nonisolated static let expectedTeamId = "P5YL2MWHJ8"
     private nonisolated static let expectedBundleId = "app.tyrchen.inputmethod.Chime"
     private static let manifestURLs: [URL] = [
-        URL(string: "https://tyrchen.github.io/chime/releases-manifest.json")!,
-        URL(string: "https://raw.githubusercontent.com/tyrchen/chime/main/site/releases-manifest.json")!
+        URL(string: "https://raw.githubusercontent.com/makabaka23333/chime/main/site/releases-manifest.json")!
     ]
     private static let checkIntervalSeconds: TimeInterval = 86_400
     private static let lastAutoCheckDefaultsKey = "chime.updater.lastAutoCheckEpoch"
@@ -363,7 +362,7 @@ public final class ChimeUpdateManager: ObservableObject {
             expectedZipBytes = manifest.app_zip_bytes ?? 17_000_000
             labelPrefix = "正在下载 Chime v\(ver) 轻量更新包"
         } else {
-            downloadURLString = "https://github.com/tyrchen/chime/releases/download/v\(ver)/Chime-v\(ver)-macos-arm64.zip"
+            downloadURLString = "https://github.com/makabaka23333/chime/releases/download/v\(ver)/Chime-v\(ver)-macos-arm64.zip"
             expectedZipSha = manifest.zip_sha256.lowercased()
             expectedZipBytes = nil
             labelPrefix = "正在下载 Chime v\(ver) 应用包"
@@ -518,7 +517,7 @@ public final class ChimeUpdateManager: ObservableObject {
 
     private func performSystemPkgUpdate(manifest: ChimeReleaseManifest) async {
         let ver = manifest.version
-        guard let url = URL(string: "https://github.com/tyrchen/chime/releases/download/v\(ver)/Chime-v\(ver)-macos-arm64.pkg") else {
+        guard let url = URL(string: "https://github.com/makabaka23333/chime/releases/download/v\(ver)/Chime-v\(ver)-macos-arm64.pkg") else {
             statusMessage = "无效的安装包地址。"
             return
         }
@@ -722,7 +721,7 @@ public final class ChimeUpdateManager: ObservableObject {
 
         let packVer = manifest.effectivePacksVersion
         let packTag = manifest.effectivePacksReleaseTag
-        guard let url = URL(string: "https://github.com/tyrchen/chime/releases/download/\(packTag)/\(packId).imepack.zip") else {
+        guard let url = URL(string: "https://github.com/makabaka23333/chime/releases/download/\(packTag)/\(packId).imepack.zip") else {
             return false
         }
 

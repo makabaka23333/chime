@@ -1991,12 +1991,28 @@ impl ChimeEngine {
         // or space was typed right after the trigger clause, e.g. `月有悲欢离合，` -> `Tab` ->
         // `人有旦夕祸福`)!
         if !is_composing {
+            // Esc 只压制当前可见的 ghost；任何非 Tab 击键都应复位 dismissed，确保下次 Tab
+            // 一击即中。
+            if event.virtual_key() != VirtualKey::Tab && self.sessions[idx].ghost_dismissed {
+                self.sessions[idx].ghost_dismissed = false;
+            }
             match event.virtual_key() {
-                VirtualKey::Tab if !event.shift && !self.sessions[idx].ghost_dismissed => {
+                VirtualKey::Tab if !event.shift => {
+                    // Esc-dismissed: clear the flag and re-attempt ghost in the SAME press.
+                    let was_dismissed = self.sessions[idx].ghost_dismissed;
+                    self.sessions[idx].ghost_dismissed = false;
                     let resolved_ghost = self.sessions[idx]
                         .ghost_suggestion
                         .take()
                         .or_else(|| self.compute_ghost_for_session(idx));
+                    // When re-attempting after Esc, suppress the same ghost from immediately
+                    // re-appearing (it was just dismissed); other ghosts are fair game.
+                    let resolved_ghost = if was_dismissed {
+                        resolved_ghost
+                            .filter(|g| Some(g) != self.sessions[idx].ghost_suggestion.as_ref())
+                    } else {
+                        resolved_ghost
+                    };
                     if let Some(ghost) = resolved_ghost {
                         let prev_w = self.sessions[idx].last_committed_word.clone();
                         if !prev_w.is_empty() {
@@ -2010,7 +2026,6 @@ impl ChimeEngine {
                         return self.build_snapshot(idx, true, ghost);
                     }
                     self.sessions[idx].ghost_suggestion = None;
-                    self.sessions[idx].ghost_dismissed = false;
                 }
                 VirtualKey::Escape if self.sessions[idx].ghost_suggestion.is_some() => {
                     // Dismiss ghost suggestion on Escape without passing Esc to host app!

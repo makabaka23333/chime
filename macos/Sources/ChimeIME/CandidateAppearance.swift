@@ -11,7 +11,7 @@ enum CandidateAppearance {
 
     static func make(from config: ChimeConfigDTO) -> PanelAppearance {
         PanelAppearance(
-            material: CandidateMaterialKind(rawValue: config.candidate_material) ?? .vibrancy,
+            material: CandidateMaterialKind(rawValue: config.candidate_material) ?? .glass,
             panelRadius: CGFloat(config.candidate_panel_radius),
             paddingV: CGFloat(config.candidate_padding_v),
             paddingH: CGFloat(config.candidate_padding_h)

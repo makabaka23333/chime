@@ -179,6 +179,32 @@ fn test_should_rollback_typo_correction_on_tab_and_support_step_by_step_prefix()
 }
 
 #[test]
+fn test_idle_tab_recovers_after_escape_and_commits_ghost_in_one_press() {
+    let mut engine = ChimeEngine::default();
+    let sid = engine.create_session("md.obsidian");
+    for b in *b"tianshengwocai" {
+        let _ = engine.process_key(sid, key(b, 0), 200);
+    }
+    // Tab commits the full Completion candidate and produces a ghost for the next clause.
+    let t1 = engine.process_key(sid, key(0, 0x30), 200);
+    assert!(t1.committed_text.contains("必有用"));
+    let first_ghost = t1.ghost_text.clone();
+    assert!(!first_ghost.is_empty(), "expected ghost after commit");
+
+    // Dismiss the ghost with Escape, then immediately Tab.
+    let esc = engine.process_key(sid, key(0, 0x35), 200);
+    assert!(esc.handled);
+    assert!(esc.ghost_text.is_empty());
+
+    // The very next Tab should commit the recovered ghost in ONE press.
+    let tab = engine.process_key(sid, key(0, 0x30), 200);
+    assert_eq!(
+        tab.committed_text, first_ghost,
+        "Tab after Esc should commit the recovered ghost in one press, got empty"
+    );
+}
+
+#[test]
 fn test_should_expand_5x5_grid_pick_single_chars_and_learn_online_habits() {
     let mut engine = ChimeEngine::default();
     let sid = engine.create_session("com.mitchellh.ghostty");

@@ -1,25 +1,13 @@
 import AppKit
 import QuartzCore
 
-/// Backdrop material for the floating candidate panel. `glass` needs macOS 26 and degrades to vibrancy below it.
+/// Backdrop material for the floating candidate panel: liquid glass on macOS 26+.
 public enum CandidateMaterialKind: String, CaseIterable, Identifiable, Sendable {
-    case vibrancy
     case glass
 
     public var id: String { rawValue }
 
-    public var label: String {
-        switch self {
-        case .vibrancy: return "毛玻璃"
-        case .glass: return "液态玻璃"
-        }
-    }
-
-    public var isGlassSupported: Bool {
-        guard self == .glass else { return true }
-        if #available(macOS 26.0, *) { return true }
-        return false
-    }
+    public var label: String { "液态玻璃" }
 }
 
 /// Tuning dials for `PanelBackdrop`. Defaults reproduce the v0.26.0 chrome.
@@ -34,13 +22,13 @@ public struct PanelAppearance: Equatable, Sendable {
     public var continuousCorners: Bool
     public var bleedMargin: CGFloat
     public var shadowEnabled: Bool
-    /// The mode HUD uses a darker vibrancy than the candidate panel; a Bool keeps this `Sendable`.
+    /// The mode HUD uses a darker material than the candidate panel; a Bool keeps this `Sendable`.
     public var usesHUDMaterial: Bool
 
     public static let `default` = PanelAppearance()
 
     public init(
-        material: CandidateMaterialKind = .vibrancy,
+        material: CandidateMaterialKind = .glass,
         panelRadius: CGFloat = 11,
         paddingV: CGFloat = 7,
         paddingH: CGFloat = 10,
@@ -71,10 +59,10 @@ private final class BleedContainer: NSView {
     }
 }
 
-/// Owns the panel chrome: a bleed container, the material backdrop, and the tint overlay.
+/// Owns the panel chrome: a bleed container and the material backdrop.
 @MainActor
 public final class PanelBackdrop {
-    private enum BackdropKind { case glass, vibrancy, opaque }
+    private enum BackdropKind { case glass, opaque }
 
     private struct ChromeState: Equatable {
         var appearance: PanelAppearance
@@ -83,15 +71,9 @@ public final class PanelBackdrop {
         var border: NSColor?
     }
 
-    private enum Metrics {
-        static let borderWidth: CGFloat = 0.75
-        static let borderAlpha: CGFloat = 0.35
-    }
-
     private let bleedContainer = BleedContainer()
     private var backdrop: NSView?
     private var backdropConstraints: [NSLayoutConstraint] = []
-    private var tintOverlay: NSView?
     private var contentHost: NSView?
     private var tintColor: NSColor?
     private var borderColor: NSColor?
@@ -133,12 +115,7 @@ public final class PanelBackdrop {
     public var container: NSView { bleedContainer }
 
     public func update(_ appearance: PanelAppearance) {
-        let previousKind = backdropKind
         self.appearance = appearance
-        guard backdropKind == previousKind else {
-            rebuild()
-            return
-        }
         applyBleed()
         applyChrome()
     }
@@ -165,10 +142,7 @@ public final class PanelBackdrop {
     /// Glass brings its own lit edge, so the solid window shadow would read as a fake dark plate.
     public var shouldSuppressWindowShadow: Bool { backdropKind == .glass }
 
-    /// The material as actually rendered; `glass` reports `vibrancy` on macOS below 26.
-    public var effectiveMaterial: CandidateMaterialKind {
-        appearance.material == .glass && glassAvailable ? .glass : .vibrancy
-    }
+    public var effectiveMaterial: CandidateMaterialKind { appearance.material }
 
     /// For `rootStack.edgeInsets`; the bleed margin is not part of it.
     public var contentInsets: NSEdgeInsets {
@@ -184,7 +158,7 @@ public final class PanelBackdrop {
         applyChromeColors(tint: color, border: borderColor)
     }
 
-    /// Tint and border come from the host theme; a nil border falls back to the system separator.
+    /// Tint comes from the host theme; glass has no border concept.
     public func applyChromeColors(tint: NSColor?, border: NSColor?) {
         tintColor = tint
         borderColor = border
@@ -210,20 +184,13 @@ public final class PanelBackdrop {
 
     // MARK: - Backdrop construction
 
-    private var glassAvailable: Bool {
-        if #available(macOS 26.0, *) { return true }
-        return false
-    }
-
     private var backdropKind: BackdropKind {
         if NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency { return .opaque }
-        return effectiveMaterial == .glass ? .glass : .vibrancy
+        return .glass
     }
 
     private func rebuild() {
         detachContentHost()
-        tintOverlay?.removeFromSuperview()
-        tintOverlay = nil
         backdrop?.removeFromSuperview()
         appliedChrome = nil
 
@@ -250,38 +217,16 @@ public final class PanelBackdrop {
         switch backdropKind {
         case .glass:
             if #available(macOS 26.0, *) { return NSGlassEffectView() }
-            return makeVibrancyBackdrop()
-        case .vibrancy:
-            return makeVibrancyBackdrop()
+            let plain = NSView()
+            plain.wantsLayer = true
+            plain.layer?.masksToBounds = true
+            return plain
         case .opaque:
             let plain = NSView()
             plain.wantsLayer = true
             plain.layer?.masksToBounds = true
             return plain
         }
-    }
-
-    private func makeVibrancyBackdrop() -> NSView {
-        let vibrancy = NSVisualEffectView()
-        vibrancy.material = appearance.usesHUDMaterial ? .hudWindow : .popover
-        vibrancy.blendingMode = .behindWindow
-        vibrancy.state = .active
-        vibrancy.wantsLayer = true
-        vibrancy.layer?.masksToBounds = true
-        vibrancy.layer?.borderWidth = Metrics.borderWidth
-
-        let overlay = NSView()
-        overlay.wantsLayer = true
-        overlay.translatesAutoresizingMaskIntoConstraints = false
-        vibrancy.addSubview(overlay)
-        NSLayoutConstraint.activate([
-            overlay.leadingAnchor.constraint(equalTo: vibrancy.leadingAnchor),
-            overlay.trailingAnchor.constraint(equalTo: vibrancy.trailingAnchor),
-            overlay.topAnchor.constraint(equalTo: vibrancy.topAnchor),
-            overlay.bottomAnchor.constraint(equalTo: vibrancy.bottomAnchor)
-        ])
-        tintOverlay = overlay
-        return vibrancy
     }
 
     /// Re-hosts the content view without touching its subviews; only the host moves, never its content.
@@ -328,26 +273,16 @@ public final class PanelBackdrop {
         let state = ChromeState(appearance: appearance, radius: radius, tint: tintColor, border: borderColor)
         guard state != appliedChrome else { return }
         appliedChrome = state
-        let curve: CALayerCornerCurve = appearance.continuousCorners ? .continuous : .circular
-        let tint = state.tint
-        let stroke = (state.border ?? NSColor.separatorColor.withAlphaComponent(Metrics.borderAlpha))
 
         backdrop.effectiveAppearance.performAsCurrentDrawingAppearance {
             if #available(macOS 26.0, *), let glass = backdrop as? NSGlassEffectView {
                 // Glass has no border concept and always draws its own lit edge; tint is the only coloring hook.
                 glass.style = .regular
                 glass.cornerRadius = radius
-                glass.tintColor = tint
-            } else if let vibrancy = backdrop as? NSVisualEffectView {
-                vibrancy.layer?.cornerRadius = radius
-                vibrancy.layer?.cornerCurve = curve
-                vibrancy.layer?.borderColor = stroke.cgColor
-                tintOverlay?.layer?.backgroundColor = (tint ?? .clear).cgColor
+                glass.tintColor = state.tint
             } else {
                 backdrop.layer?.cornerRadius = radius
-                backdrop.layer?.cornerCurve = curve
-                backdrop.layer?.borderWidth = Metrics.borderWidth
-                backdrop.layer?.borderColor = stroke.cgColor
+                backdrop.layer?.cornerCurve = state.appearance.continuousCorners ? .continuous : .circular
                 backdrop.layer?.backgroundColor = NSColor.windowBackgroundColor.cgColor
             }
         }
