@@ -461,6 +461,51 @@ fn test_should_report_and_remove_installed_imepack_safely() {
 }
 
 #[test]
+fn test_should_report_and_remove_user_dicts_individually() {
+    let support_dir = tempfile::tempdir().unwrap_or_else(|_| std::process::abort());
+    let dict_src = tempfile::tempdir().unwrap_or_else(|_| std::process::abort());
+
+    let write_tsv = |name: &str, surface: &str| {
+        let p = dict_src.path().join(name);
+        std::fs::write(&p, format!("{surface}\tde\n")).unwrap_or_else(|_| std::process::abort());
+        p
+    };
+    let first = write_tsv("first-dict.tsv", "嘚瑟");
+    let second = write_tsv("second-dict.tsv", "嘚啵");
+
+    let mut engine = ChimeEngine::with_data_dir(support_dir.path(), None)
+        .unwrap_or_else(|_| std::process::abort());
+    assert!(engine.status().dict_details.is_empty());
+
+    assert_eq!(
+        engine
+            .import_external_asset(&first)
+            .unwrap_or_else(|_| std::process::abort()),
+        1
+    );
+    engine
+        .import_external_asset(&second)
+        .unwrap_or_else(|_| std::process::abort());
+
+    let st = engine.status();
+    assert_eq!(st.dict_details.len(), 2);
+    assert_eq!(st.dict_details[0].name, "first-dict");
+    assert!(st.dict_details[0].word_count > 0);
+    assert!(st.dict_details[0].size_bytes > 0);
+    assert_eq!(st.dict_details[1].name, "second-dict");
+
+    assert!(!engine.remove_installed_dict("../etc"));
+    assert!(!engine.remove_installed_dict("missing"));
+    assert!(engine.remove_installed_dict("first-dict"));
+
+    let st = engine.status();
+    assert_eq!(st.dict_details.len(), 1);
+    assert_eq!(st.dict_details[0].name, "second-dict");
+    assert!(engine.remove_installed_dict("second-dict"));
+    assert!(engine.status().dict_details.is_empty());
+}
+
+#[test]
 fn test_should_auto_correct_inline_english_preserve_case_exempt_terminals_and_undo_on_backspace() {
     let mut engine = ChimeEngine::default();
     let sid = engine.create_session("md.obsidian");
@@ -1126,5 +1171,36 @@ fn committing_an_initial_shorthand_records_the_character_not_the_letter() {
     assert!(
         learned.iter().all(|&surface| surface != "d"),
         "user_habits must not learn the raw letter `d -> d`, got {learned:?}"
+    );
+}
+
+#[test]
+fn imported_dictionary_accepts_tone_marked_readings() {
+    // Rime/.dict.yaml exports carry Unicode tone marks; dropping them silently lost whole files.
+    let mut lex = Lexicon::new();
+    for reading in ["de", "de2", "dé", "dé2", "DÉ", " de2 "] {
+        assert!(
+            lex.insert_pinyin_word("嘚", reading, -2.5, false),
+            "reading {reading:?} should normalize to a valid syllable"
+        );
+    }
+    // An apostrophe is a syllable separator, not a tone form, so it must stay rejected.
+    assert!(!lex.insert_pinyin_word("嘚", "d'e", -2.5, false));
+}
+
+#[test]
+fn user_imported_single_character_surfaces_for_its_initial() {
+    let mut engine = ChimeEngine::default();
+    // -2.5 is the ceiling weight_to_log_prob can produce for an imported entry.
+    engine
+        .lexicon_mut()
+        .insert_pinyin_word("喵", "miao", -2.5, false);
+
+    let sid = engine.create_session("md.obsidian");
+    let resp = engine.process_key(sid, key(b'm', 0), 100);
+    assert!(
+        resp.candidates.iter().any(|c| c.text == "喵"),
+        "an imported character must be reachable from its initial, got {:?}",
+        resp.candidates.iter().map(|c| &c.text).collect::<Vec<_>>()
     );
 }

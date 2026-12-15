@@ -401,6 +401,15 @@ public struct ChimeInstalledPackDTO: Decodable, Sendable, Equatable, Identifiabl
     public let has_lora: Bool
 }
 
+/// Summary of a user-imported `.imedict` dictionary reported by `chime_get_status_json`.
+public struct ChimeMountedDictDTO: Decodable, Sendable, Equatable, Identifiable {
+    public let name: String
+    public let word_count: Int
+    public let size_bytes: UInt64
+
+    public var id: String { name }
+}
+
 /// Live engine diagnostic metrics displayed in SwiftUI Settings.
 public struct ChimeStatusDTO: Decodable, Sendable, Equatable {
     public let scheme: String
@@ -413,6 +422,7 @@ public struct ChimeStatusDTO: Decodable, Sendable, Equatable {
     public let installed_packs: Int?
     public let active_loras: Int?
     public let pack_details: [ChimeInstalledPackDTO]?
+    public let dict_details: [ChimeMountedDictDTO]?
 }
 
 /// MainActor-isolated coordinator owning the persistent Rust `ChimeEngineHandle` and lightweight
@@ -1170,6 +1180,14 @@ public final class ChimeEngineBridge {
         guard let handle else { return false }
         return id.withCString { cStr in
             chime_remove_pack(handle, cStr)
+        }
+    }
+
+    @discardableResult
+    public func removeDict(name: String) -> Bool {
+        guard let handle else { return false }
+        return name.withCString { cStr in
+            chime_remove_dict(handle, cStr)
         }
     }
 

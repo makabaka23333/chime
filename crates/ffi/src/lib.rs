@@ -33,13 +33,6 @@ pub(crate) fn ffi_guard<T>(fallback: T, f: impl FnOnce() -> T) -> T {
     catch_unwind(AssertUnwindSafe(f)).unwrap_or(fallback)
 }
 
-pub(crate) fn to_c_string(s: &str) -> *mut c_char {
-    if !s.as_bytes().contains(&0) {
-        return CString::new(s).map_or(std::ptr::null_mut(), CString::into_raw);
-    }
-    CString::new(s.replace('\0', "")).map_or(std::ptr::null_mut(), CString::into_raw)
-}
-
 /// Serializes `val` directly into a NUL-terminated JSON `Vec<u8>` buffer (single allocation).
 pub(crate) fn encode_json<T: serde::Serialize>(val: &T) -> *mut c_char {
     let mut buf = Vec::with_capacity(256);
@@ -890,6 +883,28 @@ pub unsafe extern "C" fn chime_remove_pack(
     }
 }
 
+/// Removes a user-imported dictionary by name (`"base"`, `"ext"`, …) and hot-reloads the lexicon.
+///
+/// # Safety
+///
+/// `engine` and `dict_name` must be valid pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn chime_remove_dict(
+    engine: *mut ChimeEngineHandle,
+    dict_name: *const c_char,
+) -> bool {
+    if dict_name.is_null() {
+        return false;
+    }
+    // SAFETY: Caller contract.
+    unsafe {
+        with_engine_mut(engine, false, |eng| {
+            let name = CStr::from_ptr(dict_name).to_string_lossy();
+            eng.remove_installed_dict(&name)
+        })
+    }
+}
+
 /// Reloads `config.toml`, dictionaries, and neural models from disk.
 ///
 /// # Safety
@@ -1066,31 +1081,6 @@ pub unsafe extern "C" fn chime_clear_live_context(engine: *mut ChimeEngineHandle
     }
 }
 
-/// Builds a read-only context & personal-entity biasing prompt for offline `Qwen3-ASR-0.6B`,
-/// incorporating high-surprisal entities from both `user_store` and optional `surrounding_text`.
-///
-/// # Safety
-///
-/// `engine` must be valid; `surrounding_text` may be null or a valid NUL-terminated UTF-8 string.
-
-/// transcript. When `native_written` is true, legacy hardcoded filler-pruning rules are bypassed.
-///
-/// # Safety
-///
-/// `engine` must be valid; `transcript` must be a valid NUL-terminated UTF-8 string. Returned
-
-/// correction tracker.
-///
-/// # Safety
-
-/// corrected entity directly into personal context-biasing memory.
-///
-/// # Safety
-
-/// in local `SQLite` (`user_store.db`).
-///
-/// # Safety
-
 /// Returns a 26-bit lowercase ASCII bitmask (`bit 0 = 'a' .. bit 25 = 'z'`) of keys that can
 /// validly continue `session_id`'s trailing syllable (`DES-370 §1.1`).
 ///
@@ -1109,19 +1099,6 @@ pub unsafe extern "C" fn chime_engine_valid_next_pinyin_keys(
     let eng = unsafe { &*engine };
     eng.inner.valid_next_pinyin_keys(session_id)
 }
-
-/// configurable idle auto-exit timeout (`0` = stay resident forever; `> 0` = exit cleanly after
-
-/// (`1`) or classic Selection-as-Replace (`0`) (`DES-370 §2.2`).
-///
-/// # Safety
-
-/// `deliver_hygiene` + CJK/Latin spacing) so macOS and iOS share one single source of truth with
-/// zero duplicated regex logic.
-///
-/// Caller must free the returned pointer with [`chime_string_free`].
-///
-/// # Safety
 
 /// Frees a C string returned by any `chime_*` FFI function.
 ///

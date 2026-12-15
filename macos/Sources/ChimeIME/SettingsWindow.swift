@@ -9,6 +9,9 @@ import UniformTypeIdentifiers
 public final class ChimeSettingsWindowController {
     public static let shared = ChimeSettingsWindowController()
 
+    /// Last import result, rendered by the lexicon section of `ChimeSettingsView`.
+    public private(set) var importResultMessage: String?
+
     private var window: NSWindow?
 
     private init() {}
@@ -46,7 +49,12 @@ public final class ChimeSettingsWindowController {
         panel.allowsMultipleSelection = false
         NSApp.activate(ignoringOtherApps: true)
         if panel.runModal() == .OK, let url = panel.url {
-            _ = ChimeEngineBridge.shared.importAsset(url: url)
+            let imported = ChimeEngineBridge.shared.importAsset(url: url)
+            importResultMessage = imported >= 0
+                ? "已导入 \(url.lastPathComponent)：\(imported) 条词条"
+                : "导入失败：\(url.lastPathComponent)"
+        } else {
+            importResultMessage = nil
         }
     }
 
@@ -652,6 +660,30 @@ struct ChimeSettingsView: View {
                     Spacer()
                     Button("清空个人习惯词频…", role: .destructive) {
                         confirmClearHabits = true
+                    }
+                }
+                if let importResultMessage = ChimeSettingsWindowController.shared.importResultMessage {
+                    Text(importResultMessage)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                if let dicts = status?.dict_details, !dicts.isEmpty {
+                    Divider()
+                    ForEach(dicts) { dict in
+                        HStack(spacing: 8) {
+                            Text(dict.name)
+                                .fontWeight(.medium)
+                            Text("\(dict.word_count) 词条 · \(ByteCountFormatStyle().format(Int64(dict.size_bytes)))")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Button("卸载") {
+                                _ = ChimeEngineBridge.shared.removeDict(name: dict.name)
+                                status = ChimeEngineBridge.shared.getStatus()
+                            }
+                            .controlSize(.small)
+                        }
                     }
                 }
 

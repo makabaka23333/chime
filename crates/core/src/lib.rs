@@ -29,7 +29,7 @@ use chime_decoder::apply_anti_jitter_freeze_window;
 pub use chime_decoder::{Candidate, NeuralReranker};
 use chime_decoder::{DecodeContext, IncrementalDecodeCache, LatticeDecoder, MatchKind};
 use chime_lexicon::{
-    CompiledDictBuilder, EnglishEditKind, Lexicon, TypingSample, UserStore,
+    CompiledDict, CompiledDictBuilder, EnglishEditKind, Lexicon, TypingSample, UserStore,
     import_macos_text_replacements, parse_bdict_bytes, parse_rime_dict_yaml, parse_scel_bytes,
     parse_tsv_dict,
 };
@@ -172,6 +172,17 @@ pub struct InstalledPackSummary {
     pub has_lora: bool,
 }
 
+/// Summary of a single user-imported `.imedict` mounted from `dicts/`, reported to Preferences.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MountedDictSummary {
+    /// File name without extension, used as the removal key.
+    pub name: String,
+    /// Word records this dictionary contributes to the layered lexicon.
+    pub word_count: usize,
+    /// Size on disk in bytes.
+    pub size_bytes: u64,
+}
+
 /// Runtime status summary displayed in the `macOS` Preferences window.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EngineStatus {
@@ -200,6 +211,9 @@ pub struct EngineStatus {
     /// Detailed metadata for each mounted `.imepack` cartridge.
     #[serde(default)]
     pub pack_details: Vec<InstalledPackSummary>,
+    /// Detailed metadata for each user-imported `.imedict` mounted from `dicts/`.
+    #[serde(default)]
+    pub dict_details: Vec<MountedDictSummary>,
 }
 
 #[derive(Debug, Clone)]
@@ -455,6 +469,8 @@ pub struct ChimeEngine {
     async_wake_cb: AsyncWakeSlot,
     installed_packs_count: usize,
     installed_packs_meta: Vec<InstalledPackSummary>,
+    /// User-imported `.imedict` dictionaries mounted from `dicts/`.
+    mounted_dicts: Vec<MountedDictSummary>,
     inline_english_mode: bool,
     sessions: VecDeque<InputSession>,
     next_session_id: u64,
@@ -505,6 +521,7 @@ impl ChimeEngine {
             async_wake_cb: AsyncWakeSlot::default(),
             installed_packs_count: 0,
             installed_packs_meta: Vec::new(),
+            mounted_dicts: Vec::new(),
             inline_english_mode: false,
             sessions: VecDeque::with_capacity(MAX_ACTIVE_SESSIONS),
             next_session_id: 1,
@@ -542,6 +559,7 @@ impl ChimeEngine {
             async_wake_cb: AsyncWakeSlot::default(),
             installed_packs_count: 0,
             installed_packs_meta: Vec::new(),
+            mounted_dicts: Vec::new(),
             inline_english_mode: false,
             sessions: VecDeque::with_capacity(MAX_ACTIVE_SESSIONS),
             next_session_id: 1,
@@ -636,6 +654,7 @@ impl ChimeEngine {
             async_wake_cb: AsyncWakeSlot::default(),
             installed_packs_count: 0,
             installed_packs_meta: Vec::new(),
+            mounted_dicts: Vec::new(),
             inline_english_mode: false,
             sessions: VecDeque::with_capacity(MAX_ACTIVE_SESSIONS),
             next_session_id: 1,
@@ -677,6 +696,7 @@ impl ChimeEngine {
         let mut lora_specs: Vec<LoraMountSpec> = Vec::new();
         self.installed_packs_count = 0;
         self.installed_packs_meta.clear();
+        self.mounted_dicts.clear();
 
         if let Some(dir) = &self.app_support_dir {
             let dicts_dir = dir.join("dicts");
@@ -689,6 +709,15 @@ impl ChimeEngine {
                 paths.sort();
                 for path in paths {
                     let _ = lex.mount_compiled_mmap(&path);
+                    if let Ok(dict) = CompiledDict::open_mmap(&path) {
+                        self.mounted_dicts.push(MountedDictSummary {
+                            name: path.file_stem().map_or_else(Default::default, |s| {
+                                s.to_string_lossy().into_owned()
+                            }),
+                            word_count: dict.word_record_count(),
+                            size_bytes: std::fs::metadata(&path).map_or(0, |m| m.len()),
+                        });
+                    }
                 }
             }
 
@@ -870,6 +899,7 @@ impl ChimeEngine {
             installed_packs: self.installed_packs_count,
             active_loras,
             pack_details: self.installed_packs_meta.clone(),
+            dict_details: self.mounted_dicts.clone(),
         }
     }
 
@@ -931,6 +961,45 @@ impl ChimeEngine {
         }
     }
 
+    /// Records a freshly mounted `dicts/*.imedict` file into `mounted_dicts` for Preferences.
+    fn push_mounted_dict_summary(&mut self, path: &std::path::Path) {
+        if let Ok(dict) = CompiledDict::open_mmap(path) {
+            self.mounted_dicts.push(MountedDictSummary {
+                name: path
+                    .file_stem()
+                    .map_or_else(Default::default, |s| s.to_string_lossy().into_owned()),
+                word_count: dict.word_record_count(),
+                size_bytes: std::fs::metadata(path).map_or(0, |m| m.len()),
+            });
+        }
+    }
+
+    /// Removes a user-imported dictionary by name (`dicts/<name>.imedict`) and hot-reloads the
+    /// layered lexicon. Returns false when the name is invalid or the file is missing.
+    pub fn remove_installed_dict(&mut self, name: &str) -> bool {
+        let name = name.trim();
+        if name.is_empty()
+            || !name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        {
+            return false;
+        }
+        let Some(dir) = &self.app_support_dir else {
+            return false;
+        };
+        let target = dir.join("dicts").join(format!("{name}.imedict"));
+        if !target.exists() {
+            return false;
+        }
+        if std::fs::remove_file(&target).is_ok() {
+            self.reload_assets();
+            true
+        } else {
+            false
+        }
+    }
+
     /// Imports a user-selected file (`.scel`, `.bdict`, `.dict.yaml`, `.tsv`, `.imedict`,
     /// `.imepack` dir, or `.imepack.zip` archive), compiles/extracts it into `app_support_dir`, and
     /// hot-mounts immediately!
@@ -969,6 +1038,7 @@ impl ChimeEngine {
                 std::fs::copy(path, &dst)?;
             }
             self.lexicon.mount_compiled_mmap(&dst)?;
+            self.push_mounted_dict_summary(&dst);
             return Ok(1);
         }
 
@@ -996,6 +1066,7 @@ impl ChimeEngine {
             let builder = CompiledDictBuilder::from_lexicon(&imported_lex);
             builder.write_to_file(&out_path)?;
             self.lexicon.mount_compiled_mmap(&out_path)?;
+            self.push_mounted_dict_summary(&out_path);
         }
         Ok(stats.imported_entries)
     }

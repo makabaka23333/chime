@@ -45,12 +45,30 @@ pub static CANONICAL_SYLLABLES: &[&str] = &[
     "zui", "zun", "zuo",
 ];
 
-/// Normalizes tone numbers and `ü`/`u:` into canonical lowercase Pinyin (`lv`, `nve`).
+/// Maps a tone-marked Latin vowel onto its base letter, treating the `ü` series as `v`.
+#[must_use]
+fn deaccent_pinyin(c: char) -> char {
+    match c {
+        'ā' | 'á' | 'ǎ' | 'à' | 'Ā' | 'Á' | 'Ǎ' | 'À' => 'a',
+        'ē' | 'é' | 'ě' | 'è' | 'Ē' | 'É' | 'Ě' | 'È' => 'e',
+        'ī' | 'í' | 'ǐ' | 'ì' | 'Ī' | 'Í' | 'Ǐ' | 'Ì' => 'i',
+        'ō' | 'ó' | 'ǒ' | 'ò' | 'Ō' | 'Ó' | 'Ǒ' | 'Ò' => 'o',
+        'ū' | 'ú' | 'ǔ' | 'ù' | 'Ū' | 'Ú' | 'Ǔ' | 'Ù' => 'u',
+        'ǖ' | 'ǘ' | 'ǚ' | 'ǜ' | 'Ǖ' | 'Ǘ' | 'Ǚ' | 'Ǜ' => 'v',
+        _ => c,
+    }
+}
+
+/// Normalizes tone marks, tone numbers and `ü`/`u:` into canonical lowercase Pinyin (`lv`, `nve`).
 #[must_use]
 pub fn normalize_pinyin_syllable(raw: &str) -> String {
-    let trimmed = raw
+    let deaccented: String = raw
         .trim()
         .trim_end_matches(|c: char| c.is_ascii_digit())
+        .chars()
+        .map(deaccent_pinyin)
+        .collect();
+    let trimmed = deaccented
         .replace("u:", "v")
         .replace('ü', "v")
         .to_ascii_lowercase();
@@ -259,6 +277,12 @@ mod tests {
         assert_eq!(normalize_pinyin_syllable("lü4"), "lv");
         assert_eq!(normalize_pinyin_syllable("u:e"), "ve");
         assert_eq!(normalize_pinyin_syllable("shuang1"), "shuang");
+        // Unicode tone marks from Rime / .dict.yaml exports must strip to the base syllable.
+        assert_eq!(normalize_pinyin_syllable("dé"), "de");
+        assert_eq!(normalize_pinyin_syllable("DÉ2"), "de");
+        assert_eq!(normalize_pinyin_syllable("lǜ"), "lv");
+        assert_eq!(normalize_pinyin_syllable("shuāng"), "shuang");
+        assert_eq!(normalize_pinyin_syllable("nǚè"), "nve");
     }
 
     #[test]
