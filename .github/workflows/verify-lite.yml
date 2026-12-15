@@ -1,0 +1,78 @@
+name: Verify Build (Lite, No Models)
+
+# Builds these changes into an installable .app, skipping model distillation and .imepack packing.
+# Push-triggered and branch-scoped: workflow_dispatch needs this file on the default branch.
+on:
+  workflow_dispatch:
+  push:
+    branches: ["chime/keyboard-only-main"]
+
+permissions:
+  contents: read
+
+jobs:
+  build-lite:
+    # macos-26: NSGlassEffectView is a compile-time SDK symbol; #available guards runtime only.
+    runs-on: macos-26
+    env:
+      BASE_LITE_URL: https://github.com/makabaka23333/chime/releases/download/v0.39.0-keyboard-only/Chime-app-v0.39.0-macos-arm64.zip
+      # Release API `digest` field; built at d3fd96c, whose macos/Resources is identical to HEAD.
+      BASE_LITE_SHA256: 59cfaeddcd7bcd4212750b738850528c2f2c422f7b63b16597c5663ade80480a
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        run: rustup toolchain install stable --profile minimal
+
+      - name: Rust unit tests (config layer, no neural features)
+        # Quoted: a bare `config::` scalar reads as a nested YAML mapping and breaks the whole file.
+        run: 'cargo test -p chime-core --lib --no-default-features config::'
+
+      # swift-build skips build-core-dict, so no torch distillation and no .imepack packing.
+      - name: Build Swift binary (chime-ffi + ChimeIME)
+        run: make swift-build
+
+      - name: Download published lite bundle (dict + resources)
+        run: |
+          test -n "$BASE_LITE_SHA256" || { echo "FATAL: BASE_LITE_SHA256 is empty"; exit 1; }
+          curl -sL --retry 3 -o /tmp/base-lite.zip "$BASE_LITE_URL"
+          echo "$BASE_LITE_SHA256  /tmp/base-lite.zip" | shasum -a 256 -c -
+
+      - name: Assemble lite .app with the freshly built binary
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/lite && cd /tmp/lite
+          ditto -x -k /tmp/base-lite.zip .
+          APP=$(find . -maxdepth 2 -name 'Chime.app' | head -1)
+          test -n "$APP" || { echo "FATAL: Chime.app not found in base zip"; exit 1; }
+          test -f "$APP/Contents/Resources/core.imedict" || { echo "FATAL: core.imedict missing"; exit 1; }
+
+          # Swap in the binary built from this branch.
+          cp "$GITHUB_WORKSPACE/macos/.build/release/ChimeIME" "$APP/Contents/MacOS/Chime"
+
+          # Marker file, not Info.plist: the reused bundle is also 0.39.0 and must stay comparable.
+          {
+            echo "branch=$(git -C "$GITHUB_WORKSPACE" rev-parse --abbrev-ref HEAD)"
+            echo "commit=$(git -C "$GITHUB_WORKSPACE" rev-parse --short HEAD)"
+            echo "built_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            echo "run=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          } > "$APP/Contents/Resources/VERIFY_BUILD_INFO.txt"
+
+          # Re-sign ad-hoc (no Developer ID on the runner); required after replacing the binary.
+          xattr -cr "$APP"
+          codesign --force --deep --entitlements "$GITHUB_WORKSPACE/macos/Resources/Chime.entitlements" --sign - "$APP"
+          codesign --verify --deep --strict --verbose=2 "$APP"
+
+          # The bundled binary must not drag in the macOS 26+/15.4+ only stdio shim.
+          ! otool -L "$APP/Contents/MacOS/Chime" | grep -q libswift_stdio || { echo "FATAL: links libswift_stdio"; exit 1; }
+
+          cd /tmp/lite
+          COPYFILE_DISABLE=1 ditto -c -k --norsrc --noextattr --keepParent "$APP" /tmp/Chime-lite-verify.zip
+
+      - name: Upload installable .app artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Chime-lite-verify
+          path: /tmp/Chime-lite-verify.zip
+          if-no-files-found: error

@@ -12,7 +12,8 @@ concurrency:
 
 jobs:
   rust-and-swift:
-    runs-on: macos-15
+    # macos-26: NSGlassEffectView is a compile-time SDK symbol; #available guards runtime only.
+    runs-on: macos-26
     env:
       MACOSX_DEPLOYMENT_TARGET: "14.0"
     steps:
