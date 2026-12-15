@@ -8,9 +8,10 @@
 use std::{collections::HashMap, path::Path};
 
 use encoding_rs::UTF_16LE;
+use pinyin::ToPinyinMulti;
 use rusqlite::{Connection, OpenFlags};
 
-use crate::{Lexicon, LexiconError};
+use crate::{Lexicon, LexiconError, generated::POLYPHONE_WORD_OVERRIDES};
 
 /// Summary statistics returned after importing an external dictionary.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -92,6 +93,22 @@ fn import_tab_row(line: &str, lexicon: &mut Lexicon, stats: &mut ImportStats) {
         .unwrap_or(100.0);
     let log_prob = weight_to_log_prob(weight_raw);
 
+    // rime-ice `tencent.dict.yaml` ships `columns: [text, weight]` with no Pinyin column
+    // (Rime auto-annotates from its char table); detect numeric second column and annotate.
+    if let Ok(weight) = reading_or_weight.parse::<f32>() {
+        if let Some(pinyin) = annotate_surface_fallback(word) {
+            stats.total_rows += 1;
+            if lexicon.insert_pinyin_word(word, &pinyin, weight_to_log_prob(weight), false) {
+                stats.imported_entries += 1;
+            } else {
+                stats.skipped_rows += 1;
+            }
+        } else {
+            stats.skipped_rows += 1;
+        }
+        return;
+    }
+
     if lexicon.insert_pinyin_word(word, reading_or_weight, log_prob, false) {
         stats.imported_entries += 1;
     } else if word.is_ascii() && word.len() >= 2 {
@@ -99,6 +116,25 @@ fn import_tab_row(line: &str, lexicon: &mut Lexicon, stats: &mut ImportStats) {
         stats.imported_entries += 1;
     } else {
         stats.skipped_rows += 1;
+    }
+}
+
+/// Toneless Pinyin annotation for un-annotated dictionary surfaces, mirroring
+/// `base_builder::annotate_chinese_word` but usable without a pre-built overrides map.
+fn annotate_surface_fallback(word: &str) -> Option<String> {
+    let overrides: HashMap<&str, &str> = POLYPHONE_WORD_OVERRIDES.iter().copied().collect();
+    if let Some(&ov) = overrides.get(word) {
+        return Some(ov.to_string());
+    }
+    let mut syllables = Vec::with_capacity(word.chars().count());
+    for ch in word.chars() {
+        let multi = ch.to_pinyin_multi()?;
+        syllables.push(multi.into_iter().next()?.plain());
+    }
+    if syllables.is_empty() {
+        None
+    } else {
+        Some(syllables.join(" "))
     }
 }
 
@@ -366,6 +402,33 @@ sort: by_weight
             lookup_syllable("yin").unwrap_or(chime_phonetics::SyllableId(0)),
         ];
         assert_eq!(lex.lookup_exact(&ids)[0].surface, "雾凇拼音");
+    }
+
+    #[test]
+    fn test_should_auto_annotate_weight_only_rime_rows() {
+        // rime-ice `tencent.dict.yaml` shape: `columns: [text, weight]`, no Pinyin column.
+        let yaml = "\
+# Rime dictionary sample
+---
+name: tencent
+version: \"2026.12\"
+sort: by_weight
+columns:
+  - text
+  - weight
+...
+你好\t100
+重庆\t90
+";
+        let mut lex = Lexicon::new();
+        let stats = parse_rime_dict_yaml(yaml, &mut lex);
+        assert_eq!(stats.imported_entries, 2);
+        assert_eq!(stats.skipped_rows, 0);
+
+        let ni = lookup_syllable("ni").unwrap_or(chime_phonetics::SyllableId(0));
+        let hao = lookup_syllable("hao").unwrap_or(chime_phonetics::SyllableId(0));
+        let hits = lex.lookup_exact(&[ni, hao]);
+        assert!(hits.iter().any(|e| e.surface == "你好"));
     }
 
     #[test]
