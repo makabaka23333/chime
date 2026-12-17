@@ -143,7 +143,9 @@ bench: bench-dev bench-test
 
 swift-build:
 	@MACOSX_DEPLOYMENT_TARGET=14.0 RUSTFLAGS="--remap-path-prefix=$(HOME)=~" cargo build --release -p chime-ffi
-	@cd macos && MACOSX_DEPLOYMENT_TARGET=14.0 swift build -c release -Xlinker -L$(CARGO_TARGET_DIR)/release -Xlinker -w
+	# 链接器从 -target 推 sdk 戳；显式覆盖，否则 macOS 26+ 把 app 当旧版渲染（无液态玻璃）。
+	# --sdk macosx 走 Xcode SDK：本机默认解析指向坏掉的 CLT SDK，裸 --show-sdk-version 会报错。
+	@cd macos && MACOSX_DEPLOYMENT_TARGET=14.0 swift build -c release -Xlinker -L$(CARGO_TARGET_DIR)/release -Xlinker -w -Xlinker -platform_version -Xlinker macos -Xlinker 14.0 -Xlinker $$(xcrun --sdk macosx --show-sdk-version)
 
 macos-bundle: build-core-dict build-icons swift-build
 	@rm -rf "$(APP_BUNDLE)"
