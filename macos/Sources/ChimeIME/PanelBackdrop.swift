@@ -276,8 +276,8 @@ public final class PanelBackdrop {
 
         backdrop.effectiveAppearance.performAsCurrentDrawingAppearance {
             if #available(macOS 26.0, *), let glass = backdrop as? NSGlassEffectView {
-                // Glass has no border concept and always draws its own lit edge; tint is the only coloring hook.
-                glass.style = .regular
+                // .clear = fully transparent glass; .regular's milky tint read as "not liquid glass".
+                glass.style = .clear
                 glass.cornerRadius = radius
                 glass.tintColor = state.tint
             } else {
