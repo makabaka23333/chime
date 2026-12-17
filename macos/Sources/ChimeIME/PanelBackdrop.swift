@@ -22,8 +22,8 @@ public struct PanelAppearance: Equatable, Sendable {
     public var continuousCorners: Bool
     public var bleedMargin: CGFloat
     public var shadowEnabled: Bool
-    /// The mode HUD uses a darker material than the candidate panel; a Bool keeps this `Sendable`.
-    public var usesHUDMaterial: Bool
+    /// 候选面板是交互控件的玻璃容器须启用；模式 HUD 忽略鼠标事件故关闭。
+    public var interactive: Bool
 
     public static let `default` = PanelAppearance()
 
@@ -35,7 +35,7 @@ public struct PanelAppearance: Equatable, Sendable {
         continuousCorners: Bool = true,
         bleedMargin: CGFloat = 12,
         shadowEnabled: Bool = true,
-        usesHUDMaterial: Bool = false
+        interactive: Bool = true
     ) {
         self.material = material
         self.panelRadius = panelRadius
@@ -44,7 +44,7 @@ public struct PanelAppearance: Equatable, Sendable {
         self.continuousCorners = continuousCorners
         self.bleedMargin = bleedMargin
         self.shadowEnabled = shadowEnabled
-        self.usesHUDMaterial = usesHUDMaterial
+        self.interactive = interactive
     }
 }
 
@@ -276,10 +276,12 @@ public final class PanelBackdrop {
 
         backdrop.effectiveAppearance.performAsCurrentDrawingAppearance {
             if #available(macOS 26.0, *), let glass = backdrop as? NSGlassEffectView {
-                // .clear = fully transparent glass; .regular's milky tint read as "not liquid glass".
-                glass.style = .clear
+                glass.style = .regular
                 glass.cornerRadius = radius
                 glass.tintColor = state.tint
+                if #available(macOS 27.0, *), state.appearance.interactive {
+                    glass.effectIsInteractive = true
+                }
             } else {
                 backdrop.layer?.cornerRadius = radius
                 backdrop.layer?.cornerCurve = state.appearance.continuousCorners ? .continuous : .circular
