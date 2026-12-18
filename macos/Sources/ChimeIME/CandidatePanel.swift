@@ -879,13 +879,13 @@ public final class CandidatePanel: NSPanel {
 public final class StatusToastPanel: NSPanel {
     public static let shared = StatusToastPanel()
 
-    private let backdrop = PanelBackdrop(appearance: PanelAppearance(usesHUDMaterial: true))
+    private let backdrop = PanelBackdrop(appearance: PanelAppearance(interactive: false))
     private let labelHost = NSView()
     private let label = NSTextField(labelWithString: "中")
     private var labelPadding: [NSLayoutConstraint] = []
     private var dismissTask: Task<Void, Never>?
     private var theme: CandidateThemePalette = .system
-    private var chromeAppearance: PanelAppearance = PanelAppearance(usesHUDMaterial: true)
+    private var chromeAppearance: PanelAppearance = PanelAppearance(interactive: false)
 
     public func applyTheme(id: String) {
         self.theme = CandidateThemePalette.resolve(id)
@@ -896,7 +896,7 @@ public final class StatusToastPanel: NSPanel {
     /// different visual language from the bar it belongs to.
     public func applyAppearance(_ config: ChimeConfigDTO) {
         var next = CandidateAppearance.make(from: config)
-        next.usesHUDMaterial = true
+        next.interactive = false
         chromeAppearance = next
         backdrop.update(next)
         applyLabelPadding()

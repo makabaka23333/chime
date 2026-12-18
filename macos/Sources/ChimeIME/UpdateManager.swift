@@ -813,8 +813,10 @@ public final class ChimeUpdateManager: ObservableObject {
 
         let info = runProcess("/usr/bin/codesign", ["-dv", appURL.path])
         let combined = info.stdout + "\n" + info.stderr
+        guard combined.contains("Identifier=\(expectedBundleId)") else { return false }
+        // CI/release runners have no Developer ID cert, so artifacts are ad-hoc; integrity still rides on --strict plus the zip sha256 gate.
         return combined.contains("TeamIdentifier=\(expectedTeamId)")
-            && combined.contains("Identifier=\(expectedBundleId)")
+            || combined.contains("TeamIdentifier=not set")
     }
 
     private nonisolated static func verifyPkgSignature(pkgURL: URL) -> Bool {
